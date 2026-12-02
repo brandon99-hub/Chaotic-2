@@ -144,29 +144,39 @@ sequenceDiagram
 
 ### Step 2: installing the agent (once per PC)
 
-The page checks `http://127.0.0.1:8765/status`. If nothing answers, it shows:
+The page checks `http://127.0.0.1:8765/status` every few seconds. If nothing
+answers, it shows three short steps:
 
-1. **Download** `chaotic-agent.zip` (with its SHA-256 shown) and extract it.
-2. **Run** the command shown, in the extracted folder:
+1. **Download the installer** (`chaotic-agent-setup.exe`, SHA-256 shown).
+2. **Open it.** Windows will say "Windows protected your PC" because the program
+   is not code-signed: choose **More info**, then **Run anyway**.
+3. Nothing else. The page notices the agent by itself.
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Origin https://yoursite.frappe.cloud
-   ```
+The installer is one file with the site address built in, so the user types
+nothing. It needs **no administrator rights and no Python**. It:
 
-3. Press **Check again**.
+- checks this PC's TPM can be used, and stops with a clear message if not;
+- copies itself to `%LOCALAPPDATA%\ChaoticAgent\chaotic-agent.exe`;
+- records the site address and starts the agent;
+- makes it start again each time the user signs in to Windows;
+- lists it in Settings, Apps, Installed apps (that is how to remove it).
 
-The installer needs Python 3.9+ and **no administrator rights**. It copies the
-agent to `%LOCALAPPDATA%\ChaoticAgent`, records the site address, adds itself to
-the programs started when you sign in to Windows, and starts it. Your browser
-may ask permission for the page to reach apps on your device; allow it.
+Your browser may ask permission for the page to reach apps on your device; allow
+it. Running the installer again upgrades the agent in place. Removing it keeps
+the device key file, so setting the PC up again gives it the same identity.
 
-To remove: run `install.ps1 -Uninstall`.
+For IT teams: `chaotic-agent-setup.exe --quiet` installs without any pop-ups.
+
+The installer is made for one site by `scripts/build_agent_exe.py` (see 8.1).
+The page also offers the source files (`chaotic-agent.zip` with `install.ps1`,
+needs Python 3.9+) under "Advanced", for anyone who wants to read what they run.
 
 ### Step 3: first-time setup (registration)
 
 The user names the PC, **chooses the Chaotic password** (at least 12 characters,
-typed twice) and presses **Set up this PC**. This password is separate from any
-Frappe password.
+typed twice) and presses **Set up this PC**. A **Show** button beside each
+password box reveals what was typed. This password is separate from any Frappe
+password.
 
 ```mermaid
 sequenceDiagram
@@ -333,11 +343,23 @@ app's `public/zk/`.
 together, or no proof will verify. Existing users keep working only if the
 circuit itself did not change.
 
-If the agent's code changed, rebuild its download:
+If the agent's code changed, rebuild both downloads, and redeploy the Frappe app:
 
 ```powershell
 python scripts/build_agent_package.py
 ```
+
+The one-click installer needs [PyInstaller](https://pyinstaller.org) (use a
+separate virtual environment) and is built for your site address:
+
+```powershell
+pip install pyinstaller
+python scripts/build_agent_exe.py --origin https://yoursite.frappe.cloud
+```
+
+Unsigned installers trigger the Windows SmartScreen warning, and some antivirus
+products distrust any program made with PyInstaller. A code-signing certificate
+fixes the first; sending the file to the antivirus vendor fixes the second.
 
 ### 8.2 Authority
 
@@ -380,7 +402,7 @@ If the ngrok address changes, update `chaotic_api_url`. Set-up PCs are unaffecte
 
 ### 8.4 Users' PCs
 
-Windows with TPM 2.0 and Python 3.9+. Follow [step 2](#step-2-installing-the-agent-once-per-pc).
+Windows with TPM 2.0. Follow [step 2](#step-2-installing-the-agent-once-per-pc).
 
 ## 9. Reference: endpoints, methods, files
 
@@ -427,12 +449,14 @@ API documentation pages (`/docs`) are switched off.
 | `backend/models.py`, `db_store.py`, `database.py` | Database |
 | `backend/settings.py` | Required configuration |
 | `backend/tests/` | Tests |
-| `agent/server.py`, `tpm2.py`, `install.ps1`, `feasibility.py` | Agent, TPM commands, installer, TPM self-test |
+| `agent/server.py`, `tpm2.py`, `feasibility.py` | Agent, TPM commands, TPM self-test |
+| `agent/agent_main.py`, `agent_install.py` | The one-click installer program: install, start-up entry, removal |
+| `agent/install.ps1` | Script installer for the zip download (needs Python) |
 | `circuits/auth.circom` | The circuit |
 | `keys/`, `build/` | Proving and verification keys, compiled circuit |
 | `alembic/` | Database migrations |
 | `srs/` | Transparency ledger |
-| `scripts/` | `setup_snark.ps1`, `build_agent_package.py`, `chaos_analysis.py`, `benchmark.py` |
+| `scripts/` | `setup_snark.ps1`, `build_agent_package.py`, `build_agent_exe.py`, `chaos_analysis.py`, `benchmark.py` |
 | `frappe_addons/chaotic_erpnext/` | Frappe app, a separate repository: `api.py`, `www/` pages, `public/js/chaotic.js`, `public/zk/`, `public/agent/`, dashboard page, migration patch |
 
 ## 10. Security: what it protects and what it does not
@@ -502,7 +526,10 @@ Measured results: [docs/security_and_measurements.md](docs/security_and_measurem
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| "Cannot reach the Chaotic agent" | Not running, installed for another address, or browser blocked it | Re-run `install.ps1` with the exact site address; allow access to apps on this device |
+| "Cannot reach the Chaotic agent" | Not running, built for another site address, or browser blocked it | Run the installer again; make sure it was built for the exact address in the browser; allow access to apps on this device |
+| "The site could not complete the request (error 417: ...)" | The Frappe side is not configured, e.g. `chaotic_api_url` or `chaotic_api_key` missing | Read the text after the error number; fix the site config |
+| Installer says the TPM could not be used | No TPM 2.0, or it is disabled in the BIOS | Enable it, or use another PC |
+| Windows says "Windows protected your PC" | The installer is not code-signed | More info, then Run anyway |
 | "This PC is not set up yet" | No TPM key on this PC | Set it up in My devices |
 | "Start-up state has changed" | Firmware, boot or Secure Boot change | Set up the PC again |
 | Sign-in fails with the right password | PC revoked, or not set up for this account, or `CHAOTIC_SITE_ORIGIN` differs from the browser address | Check the recorded reason in the dashboard |

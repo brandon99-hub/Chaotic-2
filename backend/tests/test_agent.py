@@ -99,7 +99,11 @@ def test_form_posts_are_refused(running):
 ])
 def test_bad_requests_are_refused(running, body):
     port, quoter = running
-    assert call(port, body=body)[0] in (400, 413)
+    try:
+        status = call(port, body=body)[0]
+    except ConnectionError:         # an oversized body can be cut off while it is sent
+        status = 413
+    assert status in (400, 413)
     assert quoter.calls == []
 
 

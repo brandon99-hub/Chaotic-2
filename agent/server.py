@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_PORT = 8765
 PCR_INDICES = (0, 1, 2, 3, 7)
 PURPOSES = ("login", "enroll", "reset")
