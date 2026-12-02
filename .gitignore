@@ -69,3 +69,13 @@ htmlcov/
 temp/
 tmp/
 
+
+# Runtime data of the authority (never commit: user identifiers and keys)
+*.db
+data/cache/
+data/challenges/
+data/devices.json
+data/transparency_ledger.jsonl
+
+# Circuit dependencies
+node_modules/

@@ -1,0 +1,8 @@
+{
+  "name": "chaotic-circuits",
+  "private": true,
+  "description": "Dependencies needed to compile circuits/auth.circom",
+  "devDependencies": {
+    "circomlib": "2.0.5"
+  }
+}

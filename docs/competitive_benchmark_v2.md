@@ -3,7 +3,21 @@
 > **Researcher:** Joyce Mugure Mwenja  
 > **Registration No:** SC500/5827/2022  
 > **Institution:** Muranga University of Technology  
-> **Status:** Live Test Validated (9/9 pytest PASS)
+> **Status:** Superseded. Do not cite its results.
+
+> **Correction (November 2026).** This report describes the earlier design, and
+> its security results do not hold:
+> - the login could be bypassed without the password, and the security tests
+>   passed *through* that bypass;
+> - the password hash could be computed from public values (`Y = g0 × X`);
+> - PCR values were hashes of fixed strings, not TPM measurements;
+> - "PASS" and a 100 % score were shown when there was no data;
+> - competitor figures were taken from other publications on other hardware, so
+>   they are not a like-for-like comparison.
+>
+> Current design, limits and measured figures:
+> [security_and_measurements.md](security_and_measurements.md). The text below
+> is kept unchanged as a record.
 
 ---
 

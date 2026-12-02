@@ -1,5 +1,9 @@
 # Complete Guide: Zero-Knowledge Proofs and zkSNARKs for Authentication
 
+> **Historical (November 2026).** An early design study. It does not describe the
+> current system, and the `Y = g0 * X` circuit mentioned below was insecure. See
+> the [README](../README.md).
+
 > **Implementation Update (November 2025):** The live code base now ships with a Groth16 zkSNARK flow. The circuit in `circuits/auth.circom` (written for circom v0.5.x) enforces the simple relation `Y = g0 * X` over the BN254 field. Registration stores the commitment `Y`, and login generates Groth16 proofs via `snarkjs`. Run `pwsh scripts/setup_snark.ps1` once to compile the circuit and produce proving/verification keys.
 
 ## Table of Contents

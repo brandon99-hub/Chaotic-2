@@ -1,12 +1,24 @@
-// Auth circuit enforces knowledge of secret X such that g0 * X equals Y.
-// g0 and Y are public inputs. X is private input supplied by the prover during witness generation.
-template Auth() {
-    signal input g0;
-    signal input Y;
-    signal private input X;
+pragma circom 2.0.0;
 
-    // Direct constraint: g0 * X must equal Y
-    g0 * X === Y;
+include "poseidon.circom";   // circom -l node_modules/circomlib/circuits
+
+// Proves knowledge of X (derived from the password in the browser) such that
+// commitment = Poseidon(X), bound to one challenge.
+//
+// Public signals, in order: [commitment, challenge].
+template Auth() {
+    signal input X;              // private
+    signal input challenge;      // public: binding of purpose, user, site, nonce
+    signal output commitment;    // public: compared with the stored value
+
+    component hasher = Poseidon(1);
+    hasher.inputs[0] <== X;
+    commitment <== hasher.out;
+
+    // Groth16 binds public inputs at verification; this constraint keeps
+    // `challenge` from being optimised out of the circuit.
+    signal challengeSquared;
+    challengeSquared <== challenge * challenge;
 }
 
-component main = Auth();
+component main {public [challenge]} = Auth();

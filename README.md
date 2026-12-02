@@ -1,1319 +1,538 @@
-# zkSNARK Hardware-Attested Authentication System
+# Chaotic: password proof and TPM boot-state sign-in for ERPNext
 
-A production-grade authentication system combining **Zero-Knowledge Proofs (zkSNARKs)**, **TPM/TEE Hardware Attestation**, **Challenge-Response Protocol**, and **Cryptographic Commitments** for secure, passwordless authentication.
+Sign in to a Frappe/ERPNext site **without the password ever leaving your PC**,
+and only from a PC you set up whose start-up state has not changed.
 
-## 🌟 Key Features
+This file is the record of how the whole system works, from creating an account
+to signing in and everything between. If you change the code, change this too.
 
-- **🔐 Hardware-Backed Security**: TPM 2.0 / TEE attestation for device trust
-- **🎯 Zero-Knowledge Authentication**: Prove password knowledge without revealing it
-- **🔗 Device Binding**: Link authentication to specific hardware
-- **🎲 Challenge-Response**: Nonce-based replay protection
-- **📝 Audit Trail**: Complete transparency ledger for compliance
-- **🔄 SRS Management**: Tracked zkSNARK trusted setup ceremonies
-- **🚫 Revocation**: Instant device blocking capability
-- **🌐 Modern Web UI**: React frontend with browser-based proof generation
+## Contents
 
-## 🔐 How It Works
+1. [The idea in plain words](#1-the-idea-in-plain-words)
+2. [The parts and how they talk](#2-the-parts-and-how-they-talk)
+3. [What is stored where](#3-what-is-stored-where)
+4. [The journey of a user](#4-the-journey-of-a-user)
+   - [Step 0: an administrator creates the account](#step-0-an-administrator-creates-the-account)
+   - [Step 1: getting into My devices](#step-1-getting-into-my-devices)
+   - [Step 2: installing the agent](#step-2-installing-the-agent-once-per-pc)
+   - [Step 3: first-time setup (registration)](#step-3-first-time-setup-registration)
+   - [Step 4: signing in](#step-4-signing-in)
+   - [Step 5: more PCs, updates, lost passwords, lost PCs](#step-5-more-pcs-updates-lost-passwords-lost-pcs)
+5. [The cryptography, step by step](#5-the-cryptography-step-by-step)
+6. [Every check, and what a failure means](#6-every-check-and-what-a-failure-means)
+7. [Time limits and rate limits](#7-time-limits-and-rate-limits)
+8. [Setup and deployment](#8-setup-and-deployment)
+9. [Reference: endpoints, methods, files](#9-reference-endpoints-methods-files)
+10. [Security: what it protects and what it does not](#10-security-what-it-protects-and-what-it-does-not)
+11. [Testing and measurements](#11-testing-and-measurements)
+12. [Troubleshooting](#12-troubleshooting)
+13. [How this differs from the paper and from the earlier version](#13-how-this-differs-from-the-paper-and-from-the-earlier-version)
 
-### Architecture Overview
+---
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     User Device (TPM 2.0)                   │
-│  ┌────────────┐  ┌──────────────┐  ┌──────────────────┐   │
-│  │  Password  │→│ Hash to Field │→│  Build Witness   │   │
-│  └────────────┘  └──────────────┘  └──────────────────┘   │
-│         ↓                                    ↓               │
-│  ┌────────────────────────────────────────────────────┐    │
-│  │  TPM: Sign(nonce || timestamp || SRS_ID)           │    │
-│  │  Generate Attestation Quote (PCRs + Signature)     │    │
-│  └────────────────────────────────────────────────────┘    │
-│         ↓                                    ↓               │
-│  ┌────────────────────────────────────────────────────┐    │
-│  │  zkSNARK Prover: Generate π                        │    │
-│  │  Prove: g0*X=Y AND attestation_valid               │    │
-│  └────────────────────────────────────────────────────┘    │
-└─────────────────────┬───────────────────────────────────────┘
-                      │ Send: {x, Attestation, π}
-                      ↓
-┌─────────────────────────────────────────────────────────────┐
-│                      Server / Verifier                       │
-│  ┌─────────────────────────────────────────────────────┐   │
-│  │ 1. Verify SRS_ID                                    │   │
-│  │ 2. Verify Attestation (Cert, PCRs, Signature)       │   │
-│  │ 3. Check Timestamp Freshness                        │   │
-│  │ 4. Verify zkSNARK Proof π                           │   │
-│  │ 5. Check Device Not Revoked                         │   │
-│  │ 6. Log to Audit Trail                               │   │
-│  └─────────────────────────────────────────────────────┘   │
-│                ✓ Grant Access / ✗ Reject                    │
-└─────────────────────────────────────────────────────────────┘
-```
+## 1. The idea in plain words
 
-### Protocol Flow
+To sign in you must show **two things**, and both must answer the same one-time
+question from the server:
 
-#### 1. Device Enrollment (One-Time)
-```
-Client → Server: Enroll device
-Server: Generate device key in TPM, issue certificate
-Server: Record device in registry
-Ledger: Log enrollment event
-```
+| | Question it answers | How |
+|---|---|---|
+| **Password proof** | Do you know the password? | A zkSNARK: maths that proves you know a secret without showing it |
+| **TPM quote** | Is this one of your PCs, started up the same way as when you set it up? | The security chip in the PC signs its boot measurements |
 
-#### 2. User Registration (One-Time)
-```
-Client → Server: Request g0
-Server → Client: g0 (random field element)
-Client: Compute Y = g0 × Hash(password) mod p
-Client → Server: {user_id, g0, Y}
-Server: Store commitment (no password!)
-```
+Words used below:
 
-#### 3. Authentication (Per-Session)
-```
-Client → Server: Request challenge
-Server → Client: {N (nonce), t (timestamp), SRS_ID}
+| Word | Meaning |
+|---|---|
+| **Challenge** | A random number the server makes for one attempt. Used once, then thrown away. |
+| **Binding** | A fingerprint (SHA-256) of: what you are doing, who you are, which website, and the challenge. Both proofs sign over it, so neither can be reused elsewhere. |
+| **Salt** | A random value, different per user, mixed into the password so two equal passwords look different. Not secret. |
+| **Commitment** | A one-way fingerprint of your password-derived secret. The server keeps this instead of the password. |
+| **zkSNARK (Groth16)** | A short proof that you know the secret behind a commitment, revealing nothing else. |
+| **Trusted setup** | The one-time creation of the proving key (makes proofs) and verification key (checks them). |
+| **TPM 2.0** | A security chip in the PC. It holds keys that cannot be copied out. |
+| **PCRs** | Values inside the TPM that record how the PC booted: firmware (0, 1), add-on firmware (2, 3), Secure Boot state (7). |
+| **Quote** | The TPM's signed statement: "these are my PCR values, and here is your challenge". |
+| **Baseline** | The PCR values recorded when the PC was set up. |
+| **Authority** | The backend server that issues challenges and checks proofs. |
+| **Agent** | A small program on the user's PC that lets the website ask the TPM for a quote. |
+| **Chaos generator** | The 6D chaotic system from the source paper, mixed with operating-system randomness, used to make salts and challenges. |
 
-Client:
-  - TPM: Sign(N || t || SRS_ID) → sig_dev
-  - TPM: Read PCRs → device state
-  - Create Attestation = {sig_dev, PCRs, certificate}
-  - Hash password → X
-  - Generate zkSNARK proof: g0 × X = Y
-  
-Client → Server: {Attestation, Proof π, Public signals}
+## 2. The parts and how they talk
 
-Server:
-  - Verify attestation certificate chain ✓
-  - Verify TPM signature ✓
-  - Check timestamp freshness ✓
-  - Verify PCR policy ✓
-  - Check device not revoked ✓
-  - Verify zkSNARK proof ✓
-  - Log to audit trail ✓
-  
-Server → Client: Access granted + session token
+```mermaid
+flowchart LR
+    subgraph PC["User's Windows PC"]
+        B["Browser<br/>chaotic.js + snarkjs"]
+        A["Agent<br/>127.0.0.1:8765"]
+        T["TPM 2.0"]
+        B -- "quote request" --> A
+        A --> T
+    end
+    subgraph Cloud["Frappe Cloud"]
+        F["Frappe site<br/>chaotic_erpnext (api.py)"]
+        M["Outgoing email"]
+        F --> M
+    end
+    subgraph Host["Your server or PC"]
+        Au["Authority<br/>FastAPI 127.0.0.1:8088"]
+        D[("Database")]
+        Au --> D
+    end
+    B -- "HTTPS" --> F
+    F -- "HTTPS via ngrok + API key" --> Au
 ```
 
-## 🎓 Understanding the System
+Three rules keep this safe:
 
-### What is zkSNARK Authentication?
+1. **The browser never talks to the authority.** Only Frappe does, and every
+   request carries the secret API key.
+2. **Frappe decides who is asking** (emailed link, or the user the authority
+   confirmed). It never trusts a username sent by the browser for that.
+3. **The agent never goes through ngrok.** The browser reaches it directly on
+   the same PC, and it answers only your Frappe site.
 
-**zkSNARK** = Zero-Knowledge Succinct Non-Interactive Argument of Knowledge
+## 3. What is stored where
 
-In simple terms: **Prove you know something without revealing what you know.**
+| Place | Holds | Never holds |
+|---|---|---|
+| **Browser** | The password while you type it; a 15-minute device-management token (session storage) | Anything permanent |
+| **User's PC** `%LOCALAPPDATA%\ChaoticAgent\` | `key.json` (TPM key, encrypted by the TPM so it only works on this PC), `config.json` (site address) | The password, a usable private key |
+| **TPM** | The root key that protects `key.json`; the PCR values | |
+| **Frappe** | Normal User records; short-lived link, session and challenge entries in its cache | Password, salt, commitment, device keys |
+| **Authority database** | `accounts`: user, salt, commitment · `tpm_devices`: device id, label, public key, PCR baseline, active/revoked, last sign-in · `auth_events`: what happened, success, reason, time taken | Password, password hash, private keys |
+| **Authority files** `data/` | `challenges/` (open challenges), `transparency_ledger.jsonl` (event log) | |
 
-#### Traditional Login (Insecure):
-```
-You → Server: "My password is MySecretPass123"
-Server: Checks if it matches stored hash
-Problem: Password travels over network, server stores hash
-```
+Tables from the earlier version (`users`, `devices`, `audit_logs`) are left in
+the database untouched and are no longer used.
 
-#### zkSNARK Login (Secure):
-```
-You → Server: "Here's a proof I know the password"
-Server: Verifies proof mathematically
-Benefit: Password NEVER leaves your device, server NEVER sees it!
-```
+## 4. The journey of a user
 
-### The Three Phases Explained
+### Step 0: an administrator creates the account
 
-#### Phase 1: Trusted Setup (ONE TIME - Before Deployment)
+An administrator creates the user in Frappe as normal. There is **no public
+signup**, and this system never creates users or gives roles. `Administrator`
+and `Guest` cannot use this sign-in.
 
-**What happens:**
-- Multiple independent people (participants) contribute randomness
-- Creates two keys: Proving Key and Verification Key
-- Secret parameters (called "toxic waste") are generated and DESTROYED
+### Step 1: getting into My devices
 
-**Who's involved:** 3-5+ independent participants (real people/organizations)
+`/chaotic-devices` is where a user manages their PCs. Typing an email is not
+enough; they must prove the mailbox is theirs.
 
-**When:** Once, before the system goes live
-
-**Output:**
-- `auth_proving_key.zkey` (8-12 MB) - Used to create proofs
-- `auth_verification_key.json` (2 KB) - Used to verify proofs
-
-**Why multiple participants?**
-
-If ONE person runs the setup alone, they could forge proofs for ANY user! With multiple participants, as long as ONE is honest and destroys their secret, the system is secure.
-
-```
-Security Guarantee: 1 honest participant out of N = System is secure!
-
-Example:
-- 5 participants total
-- 4 are malicious and keep their secrets
-- 1 is honest and destroys their secret
-- Result: System is STILL SECURE! ✓
-```
-
-**Real-world examples:**
-- Zcash: 200+ participants
-- Ethereum: 1000+ participants  
-- Hermez: 300+ participants
-
-#### Phase 2: User Registration (Once Per User)
-
-**What happens:**
-1. Server generates random number `g0`
-2. User enters password → hashed to `X`
-3. User computes commitment: `Y = g0 × X`
-4. User sends `{g0, Y}` to server (NOT the password!)
-5. Server stores commitment
-
-**What's stored on server:**
-```python
-users["alice"] = {
-    "g0": "random_field_element",
-    "Y": "commitment"
-}
-# ❌ Password is NEVER stored
-# ❌ Password hash is NEVER stored
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant B as Browser
+    participant F as Frappe
+    participant E as Email
+    U->>B: Open /chaotic-devices, type email
+    B->>F: request_device_link(email)
+    F-->>B: "If that account exists, a link has been emailed"
+    F->>E: In the background, only if the user is real and enabled
+    E-->>U: Link /chaotic-devices#35;token=...
+    U->>B: Click link, then press "Open My devices"
+    B->>F: confirm_device_link(token)
+    F-->>B: Session token (15 minutes) and the user's name
 ```
 
-**Why this is secure:**
-- Given `g0` and `Y`, it's mathematically impossible to compute `X` (the password)
-- This is the Discrete Logarithm Problem - computationally infeasible!
+- The reply is the same whether or not the account exists, so nobody can use it
+  to find out who has an account.
+- The token sits after `#`, so it is not sent to web servers or their logs.
+- Frappe stores only a hash of the token. It works **once**.
+- A button press is required, so email scanners that open links do not use it up.
+- The session only allows device management. It is not a Frappe login.
 
-**Hardware Mode Addition:**
-- Device is auto-enrolled during registration
-- TPM generates non-exportable key (welded to the chip)
-- PCR baseline captured (system state snapshot)
+### Step 2: installing the agent (once per PC)
 
-#### Phase 3: Login (Every Time)
+The page checks `http://127.0.0.1:8765/status`. If nothing answers, it shows:
 
-**What happens:**
-1. User enters password → hashed to `X`
-2. User generates zkSNARK proof: "I know X such that g0 × X = Y"
-3. User sends proof to server (NOT the password!)
-4. Server verifies proof
-5. If valid → Access granted!
+1. **Download** `chaotic-agent.zip` (with its SHA-256 shown) and extract it.
+2. **Run** the command shown, in the extracted folder:
 
-**Hardware Mode Addition:**
-1. Server sends challenge (nonce + timestamp)
-2. TPM signs challenge with hardware-protected key
-3. TPM includes PCR measurements (system state)
-4. Server verifies:
-   - TPM signature (proves it's Alice's device)
-   - PCRs match baseline (proves system not tampered)
-   - zkSNARK proof (proves password knowledge)
-   - Nonce matches (prevents replay attacks)
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Origin https://yoursite.frappe.cloud
+   ```
 
-### Understanding the Keys
+3. Press **Check again**.
 
-#### Proving Key (8-12 MB)
-- **Purpose:** Create proofs
-- **Used by:** User's browser during login
-- **Analogy:** A puzzle maker that creates mathematical puzzles
-- **Created:** Once during trusted setup
-- **Reused:** For ALL users, ALL logins, FOREVER
+The installer needs Python 3.9+ and **no administrator rights**. It copies the
+agent to `%LOCALAPPDATA%\ChaoticAgent`, records the site address, adds itself to
+the programs started when you sign in to Windows, and starts it. Your browser
+may ask permission for the page to reach apps on your device; allow it.
 
-#### Verification Key (2 KB)
-- **Purpose:** Check proofs
-- **Used by:** Server during login
-- **Analogy:** A puzzle checker that validates solutions
-- **Created:** Once during trusted setup
-- **Reused:** For ALL users, ALL logins, FOREVER
+To remove: run `install.ps1 -Uninstall`.
 
-**Think of it like:** Installing software once (trusted setup) and using it forever (registration + login).
+### Step 3: first-time setup (registration)
 
-### Understanding Hardware Attestation
+The user names the PC, **chooses the Chaotic password** (at least 12 characters,
+typed twice) and presses **Set up this PC**. This password is separate from any
+Frappe password.
 
-#### What is TPM?
-**TPM** = Trusted Platform Module - A security chip built into your computer.
-
-```
-Your Computer:
-┌─────────────────────────────────────┐
-│  CPU, RAM, Hard Drive               │
-│                                     │
-│  ┌─────────────────────────────┐   │
-│  │  TPM Chip                   │   │
-│  │  • Stores secret keys       │   │
-│  │  • Signs data               │   │
-│  │  • Keys CANNOT be exported  │   │
-│  │  • Measures system state    │   │
-│  └─────────────────────────────┘   │
-└─────────────────────────────────────┘
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant F as Frappe
+    participant Au as Authority
+    participant A as Agent + TPM
+    B->>F: device_challenge(session, "enroll")
+    F->>Au: POST /api/challenge {user, purpose: enroll}
+    Au-->>F: challenge, new salt, binding value, registered=false
+    F-->>B: (same)
+    B->>A: POST /quote {challenge, user, purpose}
+    Note over A: Works out the binding itself using its configured site.<br/>Creates the TPM key if this PC has none.
+    A-->>B: public key, signed quote, PCR values
+    Note over B: X = PBKDF2(password, salt)<br/>Proof: "I know X, commitment = Poseidon(X)", for this binding
+    B->>F: device_submit(session, "enroll", proof, quote, label)
+    F->>Au: POST /api/enroll
+    Note over Au: Checks the quote and the proof
+    Au->>Au: Save account (salt, commitment) and device (public key, PCR baseline)
+    Au-->>F: success
+    F-->>B: "This PC is set up"
 ```
 
-**Key feature:** Private keys are "welded" to the chip - cannot be copied or exported!
+After this the account exists, and this PC is its first device.
 
-#### What are PCRs?
-**PCRs** = Platform Configuration Registers - Snapshots of system components.
+### Step 4: signing in
 
-During boot, TPM measures:
-- PCR 0: BIOS firmware
-- PCR 1: BIOS configuration
-- PCR 7: Secure Boot state
+On `/chaotic-auth` (reached from the login page button) the user types email and
+Chaotic password.
 
-**Why this matters:** If malware infects the BIOS, the PCR values change and login is BLOCKED!
-
-```
-Clean System:
-PCR 0: a1b2c3d4e5f6...  ✓
-
-Hacked System (malware in BIOS):
-PCR 0: XXXXXXXXXX...  ✗ Different! Login BLOCKED!
-```
-
-#### What is Attestation?
-**Attestation** = Proof of Identity + Proof of State
-
-```
-Attestation Package:
-┌─────────────────────────────────────┐
-│ 1. Certificate (Proof of Identity) │
-│    "This is Alice's laptop"         │
-│                                     │
-│ 2. PCRs (Proof of State)            │
-│    "System hasn't been tampered"    │
-│                                     │
-│ 3. Signature (Proof of Authenticity)│
-│    "This came from Alice's TPM"     │
-│                                     │
-│ 4. Nonce (Proof of Freshness)       │
-│    "This is a fresh response"       │
-└─────────────────────────────────────┘
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant F as Frappe
+    participant Au as Authority
+    participant A as Agent + TPM
+    B->>F: login_challenge(email)
+    F->>Au: POST /api/challenge {user, purpose: login}
+    Au-->>B: (through Frappe) challenge, salt, binding value
+    B->>A: POST /quote {challenge, user, purpose: login}
+    A-->>B: quote signed by this PC's enrolled key
+    Note over B: X = PBKDF2(password, salt)<br/>Make the zkSNARK proof
+    B->>F: login(challenge_id, proof, public values, quote)
+    F->>Au: POST /api/login
+    Note over Au: 1 Use up the challenge<br/>2 Is this device known and active?<br/>3 Quote: signature, challenge, PCRs equal baseline<br/>4 Proof: right commitment, this binding, maths checks out
+    Au-->>F: success, and which user
+    F->>F: Is that user still enabled? Start the session
+    F-->>B: redirect to /app (or /me for website users)
 ```
 
-#### What is a Nonce?
-**Nonce** = Number used ONCE - Prevents replay attacks.
+The password is never sent anywhere. The server learns only that you know it.
 
-```
-Without Nonce (VULNERABLE):
-Day 1: Alice logs in → Attestation sent
-       Hacker records attestation
-Day 2: Hacker replays old attestation
-       Server accepts it ✗ PROBLEM!
+An unknown email still gets a challenge with a stable made-up salt, so the sign-in
+page does not reveal who is registered. It then fails like a wrong password.
 
-With Nonce (SECURE):
-Day 1: Server sends nonce 12345
-       Alice's TPM signs with nonce 12345
-Day 2: Server sends nonce 67890
-       Hacker tries old attestation (nonce 12345)
-       Server rejects it ✓ BLOCKED!
-```
+### Step 5: more PCs, updates, lost passwords, lost PCs
 
-### Security Model
+All of these start from `/chaotic-devices` with a fresh emailed link.
 
-#### What Each Component Prevents
+| Situation | What the user does | What happens | Needs |
+|---|---|---|---|
+| **Another PC** | Install the agent there, "Set up this PC" with the same password | A second device is added | Link + password |
+| **PCRs changed** (firmware or boot update; sign-in says the start-up state changed) | "Set up this PC" again on that PC | Baseline is replaced with the current values | Link + password |
+| **Forgot password** | "I forgot my password", choose a new one | New salt and commitment, **all other PCs revoked**, this one enrolled | Link only |
+| **Lost or stolen PC** | "Revoke" next to it | It can no longer sign in | Link only |
+| **Revoked a PC by mistake** | "Set up this PC" on it | Active again | Link + password |
+| **Email not arriving** | Administrator signs in with Frappe's own password login and fixes outgoing email | | |
 
-| Component | Prevents |
-|-----------|----------|
-| **zkSNARK Proof** | Password exposure (password never sent) |
-| **Commitment** | Server compromise (only commitment stored) |
-| **Nonce** | Replay attacks (old proofs rejected) |
-| **Timestamp** | Time-based attacks (expired challenges rejected) |
-| **TPM Signature** | Device spoofing (only Alice's TPM can sign) |
-| **PCRs** | Malware (system tampering detected) |
-| **Certificate** | Device substitution (different laptop blocked) |
-| **Multiple Participants** | Insider attacks (no single person can forge proofs) |
+## 5. The cryptography, step by step
 
-#### Attack Scenarios
+**Binding.** Each of `purpose`, `user`, `site address`, `challenge` is written as a
+4-byte length followed by its bytes, after the label `chaotic-binding-v1`, then
+hashed with SHA-256. The authority and the agent compute it **separately**; the
+agent uses the site address it was installed for, so a quote cannot be made for
+another website.
 
-**Attack 1: Hacker Steals Password**
+**Password to secret.** `X = PBKDF2-HMAC-SHA256(password, salt, 600 000 rounds)`,
+reduced to the number field the proof system uses. Slow on purpose, so guessing
+is expensive.
 
-Simple Mode:
-```
-Hacker steals password ✓
-Hacker generates zkSNARK proof ✓
-Hacker logs in successfully ✓  ← 😱 PROBLEM!
-```
+**The circuit** (`circuits/auth.circom`):
 
-Hardware Mode:
-```
-Hacker steals password ✓
-Hacker tries to generate attestation...
-Server: "Show me your TPM signature"
-Hacker: "I don't have Alice's TPM!"
-Server: "Login denied" ✗  ← ✅ BLOCKED!
-```
+| Signal | Visibility | Meaning |
+|---|---|---|
+| `X` | private | the secret; never leaves the browser |
+| `challenge` | public | the binding, as a number |
+| `commitment` | public output | `Poseidon(X)` |
 
-**Attack 2: Replay Attack**
-```
-Hacker records Alice's login ✓
-Next day, hacker replays it...
-Server: "Wrong nonce! Expected 67890, got 12345"
-Login denied ✗  ← ✅ BLOCKED!
-```
+The public values sent with a proof are `[commitment, challenge]`.
 
-**Attack 3: BIOS Malware**
-```
-Hacker infects Alice's BIOS with malware ✓
-Alice tries to login...
-TPM reads PCRs: DIFFERENT from baseline!
-Server: "System has been tampered with"
-Login denied ✗  ← ✅ BLOCKED!
-```
+**The quote.** The TPM key is a *restricted* RSA-2048 signing key: the TPM will
+only sign its own genuine reports with it, not arbitrary data. A quote carries
+the binding, the list of PCRs and a digest of their values. The authority
+recomputes that digest from the reported values and compares it with the
+baseline. The device id is the SHA-256 of the key's public part.
 
-**Attack 4: Server Compromise**
-```
-Hacker hacks server ✓
-Hacker gets: {g0, Y} commitments
-Hacker tries to compute password...
-Math: X = Y / g0 (Discrete Log Problem)
-Result: COMPUTATIONALLY INFEASIBLE ✗
-Passwords remain safe ✓
-```
+**Randomness.** Each block of random output is
+`SHA-256(counter ‖ chaotic state ‖ 32 fresh bytes from the operating system)`.
+Security rests on the operating-system bytes; the chaotic system is an extra
+mixing input. It starts from the paper's initial values, each shifted randomly.
 
-### Password Flow
+## 6. Every check, and what a failure means
 
-#### Where the Password is Used
+The authority records the exact reason (see `auth_events` and the dashboard).
+The user sees only a short code, so an attacker learns little.
 
-**Registration:**
-```
-Password: "MySecretPass123"
-    ↓ Hash
-X = SHA256("MySecretPass123") = 789012345...
-    ↓ Multiply by g0
-Y = g0 × X = 123456789...
-    ↓ Send to server
-Server stores: {g0, Y}
-```
+| Check | Recorded reason | User sees |
+|---|---|---|
+| Challenge exists, unused, right purpose | | `challenge_expired` |
+| Device is known for this user | `unknown_user_or_device` | `denied` |
+| Device not revoked | `revoked_device` | `denied` |
+| Key has the attestation-key properties | `unsuitable_key` | `denied` |
+| Quote signed by that key | `bad_signature` | `denied` |
+| Really a TPM-made quote | `not_a_quote` | `denied` |
+| Quote answers this binding | `wrong_challenge` | `denied` |
+| Covers exactly PCRs 0,1,2,3,7 | `wrong_pcr_set` | `denied` |
+| Reported PCRs match the signed digest | `pcr_digest_mismatch` | `denied` |
+| PCRs equal the baseline | `pcr_mismatch` | `pcr_mismatch` |
+| Proof's public values well formed | `malformed_signals`, `commitment_out_of_range` | `denied` |
+| Proof made for this binding | `proof_for_another_challenge` | `denied` |
+| Commitment equals the stored one | `wrong_password` | `denied` |
+| Proof verifies | `invalid_proof` | `denied` |
+| Account unchanged since the challenge | `account_changed_since_challenge` | `denied` |
 
-**Login:**
-```
-Password: "MySecretPass123"
-    ↓ Hash
-X = SHA256("MySecretPass123") = 789012345...
-    ↓ Generate proof
-Proof = "I know X such that g0 × X = Y"
-    ↓ Send to server
-Server verifies proof
-```
+Whatever the outcome, a challenge is destroyed the first time it is answered.
 
-**What is NEVER Stored:**
-- ❌ Password ("MySecretPass123")
-- ❌ Password hash (X = 789012345...)
-- ✅ Commitment (Y = g0 × X) ← This is stored
-- ✅ Random g0 ← This is stored
+## 7. Time limits and rate limits
 
-## 🛠️ Technology Stack
+| What | Limit |
+|---|---|
+| Emailed link | 15 minutes, one use |
+| Device-management session | 15 minutes |
+| Sign-in challenge | 2 minutes |
+| Setup / reset challenge | 5 minutes |
+| Challenges per user | 20 per minute (authority) |
+| Link emails to one user | 1 per minute |
+| Link requests per IP address | 10 per hour |
+| Link confirmations per IP address | 30 per hour |
+| Sign-in attempts per IP address | 100 per hour |
 
-### Cryptography
-- **Circom 2.0**: Circuit definition language
-- **snarkjs**: zkSNARK proof generation/verification
-- **Groth16**: Succinct zkSNARK proving system
-- **BN254 Curve**: 254-bit pairing-friendly elliptic curve
-- **Poseidon Hash**: ZK-friendly hash function
+## 8. Setup and deployment
 
-### Hardware Security
-- **TPM 2.0**: Trusted Platform Module (Infineon, Intel, etc.)
-- **tpm2-pytss**: Python TPM interface
-- **Non-exportable keys**: Hardware-protected signing
-- **PCR Attestation**: Platform integrity measurement
+Needs Python 3.11, Node.js, circom 2, and snarkjs (`npm install -g snarkjs`).
 
-### Backend
-- **Python 3.8+**: Core logic
-- **FastAPI**: Modern async web framework
-- **Uvicorn**: ASGI server
-- **Pydantic**: Data validation
-
-### Frontend
-- **React 18**: UI framework
-- **Vite**: Build tool
-- **Tailwind CSS**: Styling
-- **snarkjs (browser)**: Client-side proof generation
-
-## 📋 Prerequisites
-
-- **Python 3.8+**
-- **Node.js 16+** and npm
-- **Windows 10/11** with TPM 2.0 (or Linux with TPM support)
-- **circom** (circuit compiler)
-- **snarkjs** (proof toolkit)
-- **PowerShell** (for Windows setup)
-
-### Check Your TPM Status
+### 8.1 Circuit and keys (once, and after changing the circuit)
 
 ```powershell
-Get-Tpm
+npm install --ignore-scripts
 ```
 
-Expected output should show:
-```
-TpmPresent: True
-TpmReady: True
-TpmEnabled: True
-```
-
-## 🚀 Installation
-
-### 1. Clone Repository
-```bash
-git clone <repository-url>
-cd chaotic
-```
-
-### 2. Install Python Dependencies
-```bash
-pip install -r requirements.txt
-```
-
-This installs:
-- FastAPI, Uvicorn (web server)
-- cryptography (certificates, signing)
-- pywin32 (Windows TPM interface via WMI)
-- numpy (chaotic RNG)
-- pycryptodome (crypto primitives)
-
-### 3. Install zkSNARK Tools
-```bash
-# Install globally
-npm install -g circom snarkjs
-```
-
-### 4. Install Frontend Dependencies
-```bash
-cd frontend
-npm install
-cd ..
-```
-
-### 5. Run zkSNARK Trusted Setup
-
-> **⚠️ IMPORTANT:** The trusted setup is a critical security component. For production, you MUST use a Multi-Party Computation (MPC) ceremony with multiple independent participants.
-
-#### Understanding Trusted Setup
-
-The trusted setup creates two keys:
-- **Proving Key** - Used by clients to create proofs
-- **Verification Key** - Used by server to verify proofs
-
-**Security:** If the secret parameters ("toxic waste") are not destroyed, someone could forge proofs for ANY user!
-
-#### Option 1: Development Setup (Current - Single Participant)
-
-**For testing only! NOT for production!**
+Download `ppot_0080_12.ptau` from the
+[Perpetual Powers of Tau](https://github.com/privacy-ethereum/perpetualpowersoftau)
+into `build/ptau/`, then:
 
 ```powershell
-# Simple circuit
 pwsh scripts/setup_snark.ps1
 ```
 
-**For hardware-attested circuit:**
-```bash
-# Compile circuit
-circom circuits/auth_hardware.circom --r1cs --wasm --sym -o build/
+It verifies the ceremony file (slow, many minutes), compiles the circuit, creates
+the keys and copies `auth.wasm`, `auth.zkey` and `snarkjs.min.js` into the Frappe
+app's `public/zk/`.
 
-# Powers of Tau (Phase 1)
-snarkjs powersoftau new bn128 12 build/pot12_0000.ptau
-snarkjs powersoftau contribute build/pot12_0000.ptau build/pot12_final.ptau \
-  --name="Development" --entropy="$(openssl rand -base64 32)"
+**After rebuilding keys:** redeploy the Frappe app and restart the authority
+together, or no proof will verify. Existing users keep working only if the
+circuit itself did not change.
 
-# Prepare Phase 2
-snarkjs powersoftau prepare phase2 build/pot12_final.ptau build/pot12_ready.ptau
-
-# Circuit-specific setup (Phase 2)
-snarkjs groth16 setup build/auth_hardware.r1cs build/pot12_ready.ptau \
-  keys/auth_hw_proving_key.zkey
-
-# Export verification key
-snarkjs zkey export verificationkey keys/auth_hw_proving_key.zkey \
-  keys/auth_hw_verification_key.json
-
-# Copy to static for web
-cp build/auth_hardware_js/auth_hardware.wasm static/
-cp keys/auth_hw_proving_key.zkey static/
-```
-
-**Status:** Your `srs_registry.json` will show:
-```json
-{
-  "participants": [],  // ⚠️ Zero participants - development only!
-  "ceremony_transcript": "Development SRS - Not for production"
-}
-```
-
-#### Option 2: Use Existing Trusted Setup (Recommended for Production)
-
-Use a community-trusted Powers of Tau ceremony:
-
-```bash
-# Download Hermez's Powers of Tau (300+ participants)
-wget https://hermez.s3-eu-west-1.amazonaws.com/powersOfTau28_hez_final_15.ptau \
-  -O build/powersOfTau_production.ptau
-
-# Compile your circuit
-circom circuits/auth_hardware.circom --r1cs --wasm --sym -o build/
-
-# Setup with trusted Powers of Tau
-snarkjs groth16 setup build/auth_hardware.r1cs \
-  build/powersOfTau_production.ptau \
-  keys/prod_proving_key.zkey
-
-# Add your own contribution (optional but recommended)
-snarkjs zkey contribute keys/prod_proving_key.zkey keys/prod_final.zkey \
-  --name="YourOrganization" --entropy="$(openssl rand -base64 32)"
-
-# Export verification key
-snarkjs zkey export verificationkey keys/prod_final.zkey \
-  keys/prod_verification_key.json
-```
-
-**Update your SRS registry:**
-```python
-# In your code
-srs_manager.register_srs(
-    srs_id="hermez_production_v1",
-    ceremony_transcript="Hermez zkRollup Powers of Tau ceremony",
-    participants=["Hermez Community (300+ participants)"],
-    proving_key_path="keys/prod_final.zkey",
-    verification_key_path="keys/prod_verification_key.json"
-)
-```
-
-#### Option 3: Run Your Own MPC Ceremony (Maximum Security)
-
-For maximum trust, coordinate your own Multi-Party Computation ceremony:
-
-**Step 1: Find Participants (3-5+ independent people/organizations)**
-- Your company's security team
-- External security auditor
-- Independent cryptographer
-- Regulatory compliance officer
-- Open-source community member
-
-**Step 2: Coordinator starts the ceremony**
-```bash
-snarkjs powersoftau new bn128 12 pot_0000.ptau
-# Send pot_0000.ptau to Participant 1
-```
-
-**Step 3: Each participant contributes**
-```bash
-# Participant 1
-snarkjs powersoftau contribute pot_0000.ptau pot_0001.ptau \
-  --name="SecurityTeam-Alice" --entropy="$(openssl rand -base64 32)"
-# Participant 1 DELETES all files and sends pot_0001.ptau to Participant 2
-
-# Participant 2
-snarkjs powersoftau contribute pot_0001.ptau pot_0002.ptau \
-  --name="Auditor-Bob" --entropy="$(openssl rand -base64 32)"
-# Participant 2 DELETES all files and sends pot_0002.ptau to Participant 3
-
-# ... repeat for all participants ...
-```
-
-**Step 4: Coordinator finalizes**
-```bash
-snarkjs powersoftau prepare phase2 pot_final.ptau pot_ready.ptau
-snarkjs groth16 setup auth_hardware.r1cs pot_ready.ptau auth.zkey
-snarkjs zkey export verificationkey auth.zkey verification_key.json
-```
-
-**Step 5: Document the ceremony**
-```python
-srs_manager.register_srs(
-    srs_id="production_mpc_v1",
-    ceremony_transcript="MPC ceremony conducted December 2024",
-    participants=[
-        "SecurityTeam-Alice",
-        "Auditor-Bob",
-        "Crypto-Charlie",
-        "Compliance-David",
-        "Community-Eve"
-    ],
-    proving_key_path="keys/auth_proving_key.zkey",
-    verification_key_path="keys/auth_verification_key.json",
-    attestation_hashes=[
-        "sha256_of_pot_0001.ptau",
-        "sha256_of_pot_0002.ptau",
-        "sha256_of_pot_0003.ptau",
-        "sha256_of_pot_0004.ptau",
-        "sha256_of_pot_0005.ptau"
-    ]
-)
-```
-
-**Security Guarantee:** As long as ONE participant is honest and destroys their secret, the system is secure!
-
-### 6. Copy Circuit Artifacts to Frontend
-cp build/auth_hardware.wasm static/
-cp keys/auth_hw_proving_key.zkey static/
-cp keys/auth_hw_verification_key.json static/
-```
-
-### 6. Start the Web Stack
+If the agent's code changed, rebuild its download:
 
 ```powershell
-# Software/fallback mode (useful if no TPM)
-pwsh start_web.ps1
-
-# Real TPM mode (requires elevated PowerShell)
-pwsh start_web.ps1 -Admin
+python scripts/build_agent_package.py
 ```
 
-> **Important:** When switching between software and real TPM modes, re-enroll each
-> device so the stored certificate and signing material match the live TPM keys.
+### 8.2 Authority
 
-## ⚡ Quick Start - Automatic Device Enrollment!
-
-**🎉 Device enrollment now happens AUTOMATICALLY when you register!**
-
-### New Simplified Flow:
-1. **Register** → Account created + Device auto-enrolled ✅
-2. **Login** (simple) → Works immediately
-3. **Hardware Login** → Extra secure with TPM attestation
-
-**No manual device IDs needed - everything is automatic!**
-
----
-
-## 🔑 Simple Login vs. Hardware Login
-
-| Feature | Simple Login (default) | Hardware Login (enhanced) |
-| --- | --- | --- |
-| What is proved? | zkSNARK proves you know the password (g₀·X = Y) | Same zkSNARK proof **plus** digest of TPM attestation |
-| Hardware binding | ❌ None – any browser with the password can log in | ✅ Device-bound via TPM certificate + PCR quote |
-| Requirements | Browser + snarkjs (WASM) | Browser + snarkjs **and** TPM 2.0 (Windows pywin32 or Linux tpm2-pytss) |
-| Replay protection | Challenge nonce embedded only in zk proof | Nonce checked by both TPM signature **and** zk proof |
-| Enrollment data | Stores `g0`, `Y` commitment only | Stores commitment **and** TPM metadata (cert, PCR baseline, thumbprint/key handle) |
-| Ideal use cases | Demos, CI tests, environments without TPM | Production laptops, kiosks, or any device you physically manage |
-
-### When to use each mode?
-
-1. **Simple Login**: quickest path to try the protocol. Use when TPM hardware is unavailable or when you just want passwordless proofs.
-2. **Hardware Login**: use whenever you need device binding. Stolen credentials alone are useless because the server verifies the TPM quote and certificate match the enrolled device.
-
-### Switching between modes
-
-- UI: the landing screen shows both **“Login”** (simple) and **“Hardware Login”** cards. Pick the one you want per session.
-- Backend: both flows run on the same FastAPI instance. Hardware endpoints (`/api/devices/*`, `/api/auth/*`) kick in automatically.
-- Frontend: hardware mode fingerprints the browser (`device_<hash>`), auto-enrolls the current machine, then performs attestation + zkSNARK.
-
-### Hardware login prerequisites
-
-1. Start the stack with real TPM access:
-
-   ```powershell
-   # Elevated PowerShell
-   pwsh start_web.ps1 -Admin
-   ```
-
-2. Ensure dependencies are installed (`pywin32` on Windows or `tpm2-pytss` on Linux).
-3. Register the user (same as simple mode). The frontend immediately enrolls this device via `/api/devices/enroll`.
-4. During login the frontend:
-   - Requests a challenge `(nonce, timestamp, SRS_ID)`
-   - Asks the local TPM to sign the challenge + PCR values
-   - Builds the zkSNARK proof that ties password knowledge to the attestation digest
-   - Sends `{attestation, proof, publicSignals}` to `/api/auth/verify`
-
-If you choose the simple login, only the zkSNARK proof is generated and `/api/login` is called—no TPM interaction.
-
----
-
-## 🔧 Windows TPM Access
-
-**Your Infineon TPM 2.0 is accessed via `pywin32` (already installed).**
-
-The system automatically uses real TPM when `pywin32` is available:
 ```powershell
-# Just restart the server after installing dependencies
-python api_server.py
+pip install -r backend/requirements.txt
 ```
 
-Check console output:
-- ✅ `[TPM] Successfully connected to Windows TPM 2.0` = Real TPM
-- ⚠️ `[TPM] Using software fallback mode` = Software mode
+Add to `.env` (see `.env.example`):
 
-**Note:** Windows TPM access uses WMI (Windows Management Instrumentation) - no admin needed!
+| Setting | Meaning |
+|---|---|
+| `CHAOTIC_API_KEY` | Shared secret with Frappe, 32+ characters |
+| `CHAOTIC_SITE_ORIGIN` | Exactly the address users type for the site, e.g. `https://yoursite.frappe.cloud` |
+| `DATABASE_URL` | Database; without it, SQLite |
+| `CHAOTIC_BIND`, `CHAOTIC_PORT` | Optional; default `127.0.0.1:8088` |
 
----
-
-## 💻 Usage
-
-### Option 1: Hardware-Attested Web Interface (Production)
-
-**Terminal 1 - Start Backend:**
-```bash
-python api_hardware_server.py
-```
-
-Server runs on `http://localhost:8000`
-- API Docs: `http://localhost:8000/docs`
-- Health: `http://localhost:8000/api/health`
-
-**Terminal 2 - Start Frontend:**
-```bash
-cd frontend
-npm run dev
-```
-
-Frontend runs on `http://localhost:5173`
-
-Open browser to `http://localhost:5173` and:
-1. **Enroll Device** - Register your device with TPM
-2. **Register User** - Create account with commitment
-3. **Login** - Authenticate with hardware attestation + zkSNARK
-
-### Option 2: Simple Web Interface (Development)
-
-Use original system without hardware attestation:
-
-```bash
-# Terminal 1
-python api_server.py
-
-# Terminal 2
-cd frontend
-npm run dev
-```
-
-### Option 3: CLI Interface
-
-```bash
-python main.py
-```
-
-Follow prompts to register and login.
-
-## 📁 Project Structure
-
-```
-chaotic/
-├── README.md                          # This file (ONLY documentation)
-├── requirements.txt                   # Python dependencies
-│
-├── circuits/
-│   ├── auth.circom                    # Simple circuit (g0*X=Y)
-│   └── auth_hardware.circom           # Enhanced with attestation
-│
-├── hardware/                          # Hardware attestation
-│   ├── __init__.py
-│   ├── tpm_integration.py             # TPM 2.0 interface
-│   ├── device_manager.py              # Device enrollment/revocation
-│   └── attestation_verifier.py        # Attestation verification
-│
-├── srs/                               # Trusted setup management
-│   ├── __init__.py
-│   ├── srs_manager.py                 # SRS lifecycle
-│   └── ledger.py                      # Transparency ledger
-│
-├── Core Python Files:
-├── zkp_protocol.py                    # Simple ZKP protocol
-├── zkp_hardware_protocol.py           # Hardware-attested protocol
-├── api_server.py                      # Simple API
-├── api_hardware_server.py             # Hardware-attested API
-├── audit_logger.py                    # Security audit logging
-├── chaotic_generator.py               # 6D hyper-chaotic RNG
-├── hash_utils.py                      # Field arithmetic
-├── zksnark_utils.py                   # Proof generation/verification
-├── main.py                            # CLI interface
-│
-├── frontend/                          # React web interface
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── Login.jsx
-│   │   │   ├── Registration.jsx
-│   │   │   └── Dashboard.jsx
-│   │   └── utils/
-│   │       ├── api.js
-│   │       ├── crypto.js
-│   │       └── snarkProof.js
-│   ├── package.json
-│   └── vite.config.js
-│
-├── keys/                              # zkSNARK keys
-├── static/                            # Web-accessible artifacts
-└── build/                             # Compiled circuits
-```
-
-## 🔬 API Endpoints
-
-### Device Management
-- `POST /api/devices/enroll` - Enroll new device
-- `GET /api/devices/{device_id}` - Get device info
-- `GET /api/devices` - List all devices
-- `POST /api/devices/revoke` - Revoke device
-- `GET /api/devices/user/{user_id}` - Get user's devices
-
-### Authentication
-- `POST /api/auth/challenge` - Request challenge
-- `POST /api/auth/verify` - Verify attestation + proof
-- `GET /api/register/g0` - Get random field element
-- `POST /api/register` - Register user
-- `GET /api/users/{user_id}/data` - Get user commitment
-
-### Audit & Transparency
-- `GET /api/audit/recent` - Recent audit entries
-- `GET /api/audit/user/{user_id}` - User history
-- `GET /api/audit/device/{device_id}` - Device history
-- `GET /api/audit/verify` - Verify ledger integrity
-
-### System
-- `GET /api/health` - System status
-- `GET /api/srs` - List SRS ceremonies
-
-Full interactive docs: `http://localhost:8000/docs`
-
-## 🧪 Testing
-
-### 1. Test TPM Status
 ```powershell
-Get-Tpm
+python backend/api_server.py
 ```
 
-### 2. Test Device Enrollment
-```bash
-curl -X POST http://localhost:8000/api/devices/enroll \
-  -H "Content-Type: application/json" \
-  -d '{"device_id": "device001", "user_id": "alice"}'
-```
+New tables are created at startup (or with `alembic upgrade head`). It refuses to
+start without the API key and site address.
 
-### 3. Test Registration
-```bash
-# Get g0
-curl http://localhost:8000/api/register/g0
+For a hosted Frappe site to reach it:
 
-# Register (use returned g0)
-curl -X POST http://localhost:8000/api/register \
-  -H "Content-Type: application/json" \
-  -d '{"user_id": "alice", "g0": "12345", "Y": "67890"}'
-```
-
-### 4. Test Challenge-Response
-```bash
-# Request challenge
-curl -X POST http://localhost:8000/api/auth/challenge \
-  -H "Content-Type: application/json" \
-  -d '{"user_id": "alice", "device_id": "device001"}'
-
-# Use web UI or CLI to complete authentication
-```
-
-### 5. Check Audit Trail
-```bash
-curl http://localhost:8000/api/audit/recent
-```
-
-### 6. Verify Ledger Integrity
-```bash
-curl http://localhost:8000/api/audit/verify
-```
-
-## 🔒 Security Properties
-
-### ✅ Protections
-
-| Threat | Mitigation |
-|--------|-----------|
-| **Password Exposure** | Password never transmitted or stored |
-| **Server Compromise** | Only commitments stored (not passwords) |
-| **Replay Attacks** | Nonce + timestamp in challenge |
-| **Device Spoofing** | TPM attestation with hardware keys |
-| **Stolen Credentials** | Requires both password AND enrolled device |
-| **Man-in-the-Middle** | Cryptographic proofs cannot be forged |
-| **Brute Force** | Field-sized search space (2^254) |
-| **Session Hijacking** | Fresh proof required per session |
-
-### 🛡️ Audit & Compliance
-
-- **Transparency Ledger**: Append-only log of all events
-- **Audit Logging**: Detailed logs for forensic analysis
-- **Device Revocation**: Instant blocking capability
-- **PCR Tracking**: Platform integrity monitoring
-- **SRS Provenance**: Ceremony participant tracking
-
-### ⚠️ Limitations
-
-- **Trusted Setup**: SRS ceremony must be performed honestly
-- **Weak Passwords**: System allows weak passwords (add strength checks)
-- **Client Security**: Device must be trusted for password input
-- **Quantum**: Not post-quantum secure (BN254 vulnerable to quantum)
-- **TPM Limitations**: Software fallback if no TPM available
-
-## 📊 Performance
-
-| Operation | Time | Notes |
-|-----------|------|-------|
-| Device Enrollment | < 1s | One-time per device |
-| User Registration | < 500ms | One-time per user |
-| Challenge Generation | < 50ms | Per authentication |
-| TPM Attestation | < 200ms | Per authentication |
-| zkSNARK Proof (Browser) | 10-30s | Varies by CPU |
-| zkSNARK Proof (Server) | 5-15s | Faster than browser |
-| Proof Verification | < 100ms | Fast verification |
-| Attestation Verification | < 100ms | Includes cert check |
-
-**Artifact Sizes:**
-- `auth_hardware.wasm`: ~800 KB
-- `auth_hw_proving_key.zkey`: ~8-12 MB
-- `auth_hw_verification_key.json`: ~2 KB
-
-## 🔧 Configuration
-
-### TPM Mode
-
-The system automatically detects TPM availability:
-- **Hardware Mode**: Uses real TPM 2.0 chip
-- **Software Mode**: Cryptographic fallback for development
-
-Force software mode for testing:
-```python
-# In hardware/tpm_integration.py
-TPM_AVAILABLE = False  # Set manually
-```
-
-### PCR Policy
-
-Configure which PCRs are checked:
-```python
-# In hardware/attestation_verifier.py
-self.required_pcr_indices = [0, 1, 2, 3, 7]  # Boot integrity
-```
-
-### Timestamp Freshness
-
-Configure replay protection window:
-```python
-# In hardware/attestation_verifier.py
-self.max_timestamp_skew = 300  # 5 minutes
-```
-
-## 🐛 Troubleshooting
-
-### TPM Not Found
-
-**Problem:** `TpmPresent: False`
-
-**Solutions:**
-1. Check BIOS/UEFI settings - enable TPM
-2. Update TPM firmware
-3. Install TPM drivers
-4. System will fallback to software mode
-
-### Proof Generation Slow
-
-**Problem:** Taking > 60 seconds
-
-**Solutions:**
-1. Use smaller circuit (auth.circom instead of auth_hardware.circom)
-2. Reduce constraint count
-3. Use server-side proof generation
-4. Upgrade CPU (proof generation is CPU-intensive)
-
-### Certificate Errors
-
-**Problem:** "Certificate chain verification failed"
-
-**Solutions:**
-1. In dev mode, using self-signed certs is OK
-2. For production, get proper CA-issued certificates
-3. Check certificate expiration dates
-
-### Port Already in Use
-
-**Problem:** "Port 8000 already in use"
-
-**Solutions:**
-```bash
-# Find process
-netstat -ano | findstr :8000
-
-# Kill process (Windows)
-taskkill /PID <pid> /F
-
-# Or use different port
-python api_hardware_server.py --port 8001
-```
-
-## 🚀 Production Deployment
-
-### Backend (Gunicorn)
-```bash
-gunicorn api_hardware_server:app \
-  --workers 4 \
-  --worker-class uvicorn.workers.UvicornWorker \
-  --bind 0.0.0.0:8000 \
-  --access-logfile access.log \
-  --error-logfile error.log
-```
-
-### Frontend (Build)
-```bash
-cd frontend
-npm run build
-# Serve dist/ with nginx
-```
-
-### Database (Production Enhancement)
-
-Replace in-memory storage:
-```python
-# Use PostgreSQL for persistence
-# Use Redis for sessions
-# Use distributed key-value store
-```
-
-### Monitoring
-
-- **Prometheus** for metrics
-- **Grafana** for dashboards
-- **ELK Stack** for log aggregation
-- Monitor proof generation times
-- Track failed authentication attempts
-
-## ❓ Frequently Asked Questions (FAQ)
-
-### General Questions
-
-**Q: What makes this different from traditional password authentication?**
-
-A: Traditional systems send your password (or hash) to the server. This system uses zkSNARKs to prove you know the password WITHOUT ever sending it. The server only stores a mathematical commitment, not your password.
-
-**Q: Can I use this without a TPM chip?**
-
-A: Yes! The system has two modes:
-- **Simple Mode**: zkSNARK authentication only (works on any device)
-- **Hardware Mode**: zkSNARK + TPM attestation (requires TPM 2.0)
-
-The system automatically falls back to software mode if no TPM is detected.
-
-**Q: Is this production-ready?**
-
-A: The code is production-quality, but you need to:
-1. Run a proper MPC trusted setup (or use Hermez's)
-2. Replace in-memory storage with a database
-3. Add rate limiting and HTTPS
-4. Conduct a security audit
-
-### Trusted Setup Questions
-
-**Q: Why do I need multiple participants for trusted setup?**
-
-A: If one person runs the setup alone, they could forge proofs for ANY user. With multiple participants, as long as ONE is honest and destroys their secret, the system is secure. It's called the "1-of-N" security model.
-
-**Q: Can I just add fake names to the participants list?**
-
-A: No! Participants must be REAL PEOPLE who actually run the ceremony commands on their own computers. Fake names provide zero security.
-
-**Q: What happens if all participants are malicious?**
-
-A: If ALL participants keep their secrets, they could collaborate to forge proofs. That's why you need independent participants from different organizations who don't trust each other.
-
-**Q: Can I use the development setup for production?**
-
-A: **NO!** The development setup has zero participants (just you). You know the secrets, so you could forge proofs. Always use Option 2 (Hermez) or Option 3 (your own MPC) for production.
-
-**Q: How do I verify a trusted setup was done correctly?**
-
-A: Each participant should publish a hash of their contribution. You can verify the chain of contributions matches the published hashes. Tools like `snarkjs` have built-in verification commands.
-
-### Hardware Attestation Questions
-
-**Q: What if my TPM is compromised?**
-
-A: If an attacker gains control of your TPM, they could sign attestations. However:
-1. TPM keys are hardware-protected and very difficult to extract
-2. PCR measurements would detect system tampering
-3. You can revoke the device from the server side
-
-**Q: Why do you check PCRs?**
-
-A: PCRs detect if malware infected your BIOS or bootloader. If the PCR values change from the baseline, login is blocked. This prevents "evil maid" attacks where someone physically modifies your device.
-
-**Q: What if I update my BIOS?**
-
-A: Legitimate BIOS updates will change PCR values. You'll need to re-enroll your device to capture the new PCR baseline. This is intentional - it forces verification after system changes.
-
-**Q: Can I use this on mobile devices?**
-
-A: The current implementation uses TPM 2.0 (desktop/laptop). For mobile:
-- iOS: Use Secure Enclave (requires code changes)
-- Android: Use TEE/StrongBox (requires code changes)
-
-The zkSNARK part works on mobile browsers already!
-
-### Security Questions
-
-**Q: What if the server is hacked?**
-
-A: The attacker gets commitments `{g0, Y}` but cannot compute passwords. The Discrete Logarithm Problem makes this computationally infeasible. Your passwords remain safe!
-
-**Q: Can someone replay my login?**
-
-A: No. Each login uses a fresh nonce (random number used once). Old proofs/attestations are rejected.
-
-**Q: What if someone steals my password?**
-
-A: 
-- **Simple Mode**: They can login (same as traditional systems)
-- **Hardware Mode**: They CANNOT login without your physical device (TPM)
-
-Hardware mode provides defense-in-depth!
-
-**Q: Is this quantum-resistant?**
-
-A: No. The BN254 curve is vulnerable to quantum attacks. For post-quantum security, you'd need to:
-1. Use a quantum-resistant zkSNARK system (e.g., STARKs)
-2. Replace TPM RSA signatures with post-quantum signatures
-
-**Q: What's the performance impact?**
-
-A: 
-- Proof generation: 10-30 seconds (browser), 5-15 seconds (server)
-- Proof verification: <100ms
-- TPM attestation: <200ms
-
-The main bottleneck is client-side proof generation.
-
-### Implementation Questions
-
-**Q: Why is the proving key so large (8-12 MB)?**
-
-A: It contains encrypted mathematical formulas for the entire circuit. The verification key is only 2 KB because it only needs to check, not create.
-
-**Q: Can I reduce proof generation time?**
-
-A: Yes:
-1. Use a smaller circuit (fewer constraints)
-2. Generate proofs on the server (but user must send password hash - less secure)
-3. Use GPU acceleration (experimental)
-4. Use PLONK instead of Groth16 (different tradeoffs)
-
-**Q: Why use Poseidon hash instead of SHA-256 in the circuit?**
-
-A: Poseidon is "ZK-friendly" - much more efficient in zkSNARK circuits. SHA-256 would require 10-100x more constraints, making proofs much slower.
-
-**Q: Can I add biometric authentication?**
-
-A: Yes! You could:
-1. Hash fingerprint → use as password
-2. Add biometric data to the witness
-3. Prove "I have fingerprint X AND device Y"
-
-The circuit would need modification.
-
-**Q: How do I revoke a device?**
-
-A: Call the revocation API:
-```python
-POST /api/devices/revoke
-{
-    "device_id": "device_abc123",
-    "reason": "Device lost/stolen"
-}
-```
-
-The device status changes to "revoked" and all future logins are blocked.
-
-### Deployment Questions
-
-**Q: What database should I use for production?**
-
-A: Recommended:
-- **PostgreSQL**: For user/device data
-- **Redis**: For session management and active challenges
-- **MongoDB**: Alternative for document-based storage
-
-Replace the in-memory `self.users` and `self.devices` dictionaries.
-
-**Q: How do I handle multiple servers?**
-
-A: 
-1. Store challenges in Redis (shared across servers)
-2. Use database for user/device data
-3. Load proving/verification keys on startup
-4. Use load balancer with sticky sessions (optional)
-
-**Q: What about rate limiting?**
-
-A: Add rate limiting to prevent brute force:
-```python
-# Example with FastAPI
-from slowapi import Limiter
-
-limiter = Limiter(key_func=get_remote_address)
-
-@app.post("/api/login")
-@limiter.limit("5/minute")  # 5 attempts per minute
-async def login(request: Request):
-    ...
-```
-
-**Q: How do I monitor the system?**
-
-A: Key metrics to track:
-- Proof generation time (client-side)
-- Proof verification time (server-side)
-- Failed authentication attempts
-- Device enrollment rate
-- TPM attestation failures
-- PCR policy violations
-
-Use Prometheus + Grafana for visualization.
-
-### Troubleshooting
-
-**Q: "snarkjs: command not found"**
-
-A: Install snarkjs globally:
-```bash
-npm install -g snarkjs
-```
-
-**Q: "TPM not available" error**
-
-A: Check TPM status:
 ```powershell
-Get-Tpm
+ngrok http 8088
 ```
 
-If TPM is disabled, enable it in BIOS. The system will fall back to software mode automatically.
+### 8.3 Frappe site
 
-**Q: Proof generation fails in browser**
+1. Push the `chaotic_erpnext` repository and update the app on Frappe Cloud.
+2. Site config: `chaotic_api_url` (the ngrok address) and `chaotic_api_key`
+   (same value as `CHAOTIC_API_KEY`).
+3. Configure outgoing email.
+4. Migrate. This **erases the old `chaotic_g0` and `chaotic_y` values** from User
+   records.
 
-A: Check:
-1. WASM file is accessible: `static/auth_hardware.wasm`
-2. Proving key is accessible: `static/auth_hw_proving_key.zkey`
-3. Browser console for errors
-4. File size limits (proving key is 8-12 MB)
+If the ngrok address changes, update `chaotic_api_url`. Set-up PCs are unaffected.
 
-**Q: "Invalid proof" error**
+### 8.4 Users' PCs
 
-A: Common causes:
-1. Wrong password entered
-2. Proving/verification keys mismatch
-3. Different SRS used for proof vs verification
-4. Circuit was recompiled but keys weren't regenerated
+Windows with TPM 2.0 and Python 3.9+. Follow [step 2](#step-2-installing-the-agent-once-per-pc).
 
-**Q: PCR verification fails**
+## 9. Reference: endpoints, methods, files
 
-A: This means system state changed:
-1. BIOS update → Re-enroll device
-2. Secure Boot disabled → Re-enable or re-enroll
-3. Malware detected → Investigate!
+### Frappe methods (`chaotic_erpnext.api.*`)
 
-## 📚 References
+| Method | Who may call | Does |
+|---|---|---|
+| `request_device_link` | anyone | Emails a one-time link |
+| `confirm_device_link` | holder of a link | Gives a management session |
+| `device_challenge` | management session | Challenge for `enroll` or `reset` |
+| `device_submit` | management session | Sets up a PC or resets the password |
+| `device_list`, `device_revoke` | management session | Lists and revokes PCs |
+| `login_challenge`, `login` | anyone | Sign-in |
+| `get_chaotic_benchmarks`, `get_chaotic_health` | System Manager | Dashboard |
 
-- [Groth16 Paper](https://eprint.iacr.org/2016/260.pdf)
-- [Circom Documentation](https://docs.circom.io/)
-- [TPM 2.0 Specification](https://trustedcomputinggroup.org/resource/tpm-library-specification/)
-- [snarkjs GitHub](https://github.com/iden3/snarkjs)
-- [Zero-Knowledge Proofs](https://zkp.science/)
+### Authority API (all need header `X-Chaotic-Key`)
 
-## 📄 License
+| Route | Does |
+|---|---|
+| `POST /api/challenge` | `{user, purpose}` returns challenge, salt, binding value |
+| `POST /api/login` · `/api/enroll` · `/api/reset` | `{challenge_id, proof, public_signals, quote, label}` |
+| `GET /api/devices?user=` · `POST /api/devices/revoke` | Device list and revocation |
+| `GET /api/health` · `/api/benchmarks` · `/api/audit/verify` · `/metrics` | Status, measured figures, ledger check, Prometheus |
 
-Educational and research use. Review thoroughly before production deployment.
+API documentation pages (`/docs`) are switched off.
 
-## 🙏 Acknowledgments
+### Agent (`127.0.0.1:8765`, only your site)
 
-- Circom and snarkjs teams
-- TPM Working Group
-- Cryptography research community
-- BN254 curve designers
+| Route | Does |
+|---|---|
+| `GET /status` | Is it running; does this PC have a key |
+| `POST /quote` | `{challenge, user, purpose}` returns public key, quote, signature, PCRs. Creates the key only for `enroll` or `reset`. |
 
----
+### Files
 
-**⚠️ Security Notice:** This system demonstrates hardware-attested zkSNARK authentication. For production use:
-1. Conduct security audit
-2. Use MPC for trusted setup
-3. Implement rate limiting
-4. Add password strength requirements
-5. Deploy with HTTPS/TLS
-6. Regular security updates
+| Path | Contents |
+|---|---|
+| `backend/api_server.py` | HTTP routes and API-key check |
+| `backend/auth_service.py` | Sign-in, setup, reset and revoke rules |
+| `backend/quote_verifier.py` | TPM quote checks |
+| `backend/zksnark_utils.py` | Proof verification (calls snarkjs) |
+| `backend/protocol.py` | Binding, PCR list, derivation rounds |
+| `backend/chaotic_generator.py` | The 6D system and random output |
+| `backend/models.py`, `db_store.py`, `database.py` | Database |
+| `backend/settings.py` | Required configuration |
+| `backend/tests/` | Tests |
+| `agent/server.py`, `tpm2.py`, `install.ps1`, `feasibility.py` | Agent, TPM commands, installer, TPM self-test |
+| `circuits/auth.circom` | The circuit |
+| `keys/`, `build/` | Proving and verification keys, compiled circuit |
+| `alembic/` | Database migrations |
+| `srs/` | Transparency ledger |
+| `scripts/` | `setup_snark.ps1`, `build_agent_package.py`, `chaos_analysis.py`, `benchmark.py` |
+| `frappe_addons/chaotic_erpnext/` | Frappe app, a separate repository: `api.py`, `www/` pages, `public/js/chaotic.js`, `public/zk/`, `public/agent/`, dashboard page, migration patch |
 
-**Built with zkSNARKs + TPM 2.0 + Zero-Knowledge Cryptography** 🔐✨
+## 10. Security: what it protects and what it does not
+
+Protects against:
+
+- a stolen password used from a PC that was not set up;
+- a replayed or redirected sign-in (one-time challenge, tied to the site address);
+- the authority database revealing passwords directly;
+- sign-in from a set-up PC whose measured boot state changed;
+- a stolen or lost PC, once revoked.
+
+**Limits. State these in any report:**
+
+- **Mailbox control is account control**, because the emailed link can reset.
+- **A leaked database still allows offline guessing** of weak passwords, slowed
+  by PBKDF2. The 12-character minimum is enforced only in the browser.
+- **Setup is trust-on-first-use.** The TPM maker's certificate is not checked, so
+  the server cannot prove a key lives in real hardware.
+- **PCRs do not detect malware inside Windows**, and software running as the user
+  can ask the agent for quotes.
+- **No fingerprint or face check.** Being at the PC with the password is enough.
+- **Trusted setup:** phase 1 is a public ceremony, but phase 2 has a single
+  contributor (whoever ran the script), who could forge password proofs.
+- **The ledger is not chained:** each entry is hashed on its own, so a deleted
+  line is not detected.
+- The proof runs in a page served by Frappe, so a compromised site could capture
+  the password.
+- Windows only for now. iPhone and iPad need WebAuthn, which is future work.
+- Not post-quantum.
+
+## 11. Testing and measurements
+
+```powershell
+python -m pytest backend/tests
+```
+
+Tests use a temporary SQLite database. Some use this PC's TPM and are skipped
+without one. Real-proof tests are skipped until the circuit is built. Frappe is
+replaced by a stand-in in tests, so **a real Frappe site still has to be tested by
+hand**:
+
+- [ ] Request a link; it arrives; it works once
+- [ ] Agent is detected after installing; browser permission prompt allowed
+- [ ] Set up the PC; it appears in the list
+- [ ] Sign in with the right password; wrong password refused
+- [ ] A PC that was not set up is refused
+- [ ] Revoke; sign-in is then refused
+- [ ] Forgot password; old password and other PCs stop working
+- [ ] Restart the PC and sign in again (shows the PCR values stay stable)
+
+```powershell
+python agent/feasibility.py
+```
+
+```powershell
+python scripts/chaos_analysis.py
+```
+
+```powershell
+python scripts/benchmark.py
+```
+
+Measured results: [docs/security_and_measurements.md](docs/security_and_measurements.md).
+
+## 12. Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| "Cannot reach the Chaotic agent" | Not running, installed for another address, or browser blocked it | Re-run `install.ps1` with the exact site address; allow access to apps on this device |
+| "This PC is not set up yet" | No TPM key on this PC | Set it up in My devices |
+| "Start-up state has changed" | Firmware, boot or Secure Boot change | Set up the PC again |
+| Sign-in fails with the right password | PC revoked, or not set up for this account, or `CHAOTIC_SITE_ORIGIN` differs from the browser address | Check the recorded reason in the dashboard |
+| "The sign-in service is not reachable" | Authority or ngrok down, wrong `chaotic_api_url` or key, or keys not built | Check `/api/health` with the key |
+| No email | Outgoing email not configured, or a link was sent less than a minute ago | Configure email; wait a minute |
+| `wrong_challenge` recorded | Agent and authority use different site addresses | Make them identical |
+| `invalid_proof` for everyone | Deployed proving key and server verification key differ | Rebuild, redeploy and restart together |
+| Authority will not start | Missing API key or site address | Fill in `.env` |
+
+## 13. How this differs from the paper and from the earlier version
+
+**From the paper** (Mohammed and Mehdi, 2020): the paper uses `Y = g0^X`, MD5 and
+an RSA exchange. This project uses a Groth16 proof over a Poseidon commitment,
+PBKDF2 and TPM quotes, and uses the paper's chaotic system as a mixing input to
+random generation. Simulating the paper's equations gives one clearly positive
+Lyapunov exponent where the paper reports two, so do not call it "hyperchaotic"
+without resolving that.
+
+**From the earlier version of this project:**
+
+| Before | Now |
+|---|---|
+| `g0 * X = Y`, so the password hash could be computed | `Poseidon(X)`, one-way |
+| `{"machine_verified": true}` accepted instead of a proof | A real proof is required |
+| Server held device keys and signed for anyone | Key stays in the PC's TPM |
+| PCR values were hashes of fixed text | Real PCR values, signed by the TPM |
+| Public signup that granted System Manager | Administrator creates users |
+| React app, simple login, hardware login, remote ping | One Frappe sign-in; React app removed |
+| Chaos code was a different system and crashed after 333 values | The paper's system |
+
+Users from the earlier version must set up again. See the git history for the old
+design, and [docs/competitive_benchmark_v2.md](docs/competitive_benchmark_v2.md)
+for the withdrawn results.

@@ -28,7 +28,7 @@ load_dotenv(project_root / ".env")
 
 # Import our models metadata for autogenerate
 from backend.database import Base, DATABASE_URL
-from backend.models import User, Device, AuditLog # Ensure all models are loaded
+from backend.models import Account, TpmDevice, AuthEvent # Ensure all models are loaded
 
 # add your model's MetaData object here
 # for 'autogenerate' support
