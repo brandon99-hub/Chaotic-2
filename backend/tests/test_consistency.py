@@ -71,7 +71,7 @@ def test_asset_version_follows_file_content(tmp_path, monkeypatch):
 
 def test_every_page_script_is_versioned_by_content():
     utils = _asset_version()
-    pages = list((APP / "www").glob("chaotic-*.html"))
+    pages = list((APP / "www").glob("chaotic-*.html")) + [APP / "www" / "login.html"]
     assert pages
     for page in pages:
         text = page.read_text(encoding="utf-8")
@@ -82,3 +82,17 @@ def test_every_page_script_is_versioned_by_content():
 
 def test_hook_registers_the_template_helper():
     assert "chaotic_erpnext.utils.asset_version" in (APP / "hooks.py").read_text(encoding="utf-8")
+
+
+def test_login_page_has_what_the_script_looks_up():
+    page = (APP / "www" / "login.html").read_text(encoding="utf-8")
+    for element in ("chaotic-login-form", "chaotic-email", "chaotic-password",
+                    "chaotic-reveal-password", "chaotic-login-button", "chaotic-message"):
+        assert f'id="{element}"' in page, element
+    assert 'id="login_email"' in page            # Frappe-password fallback kept
+
+
+def test_old_sign_in_address_redirects_to_login():
+    assert not (APP / "www" / "chaotic-auth.html").exists()
+    hooks = (APP / "hooks.py").read_text(encoding="utf-8")
+    assert '"source": "/chaotic-auth", "target": "/login"' in hooks

@@ -204,8 +204,18 @@ After this the account exists, and this PC is its first device.
 
 ### Step 4: signing in
 
-On `/chaotic-auth` (reached from the login page button) the user types email and
-Chaotic password.
+On the normal `/login` page the user types email and Chaotic password and presses
+"Sign in with this PC". The email is remembered in the browser for next time. A
+collapsed "Use my Frappe password instead" form stays for Administrator and for
+accounts with no enrolled PC. (The old `/chaotic-auth` address redirects to `/login`.)
+
+This is two-factor, not passwordless: the password proof is something you know, the
+TPM quote is something you have. The password is still typed because the server's
+commitment is a lock, not a key: only someone holding the secret derived from the
+password can produce a proof for it, and storing that secret on the PC would turn it
+into a stealable credential. What changes against Frappe's own login is that the
+server never receives the password and sign-in works only from an enrolled PC in its
+recorded boot state.
 
 ```mermaid
 sequenceDiagram
