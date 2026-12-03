@@ -59,10 +59,10 @@ def _asset_version():
 def test_asset_version_follows_file_content(tmp_path, monkeypatch):
     utils = _asset_version()
     monkeypatch.setattr(utils, "PUBLIC", tmp_path)
-    utils.asset_version.cache_clear()
+    utils._versions.clear()
     (tmp_path / "a.js").write_text("one")
     first = utils.asset_version("a.js")
-    utils.asset_version.cache_clear()
+    utils._versions.clear()
     (tmp_path / "a.js").write_text("two")
     assert utils.asset_version("a.js") != first
     assert utils.asset_version("../outside") == "0"        # stays inside public/
@@ -96,3 +96,27 @@ def test_old_sign_in_address_redirects_to_login():
     assert not (APP / "www" / "chaotic-auth.html").exists()
     hooks = (APP / "hooks.py").read_text(encoding="utf-8")
     assert '"source": "/chaotic-auth", "target": "/login"' in hooks
+
+
+def test_helper_is_a_plain_function_so_frappe_registers_it():
+    """Frappe's jinja hook loader keeps only types.FunctionType objects."""
+    from types import FunctionType
+
+    assert isinstance(_asset_version().asset_version, FunctionType)
+
+
+@pytest.mark.parametrize("page", ["login", "chaotic-devices"])
+def test_pages_render_with_the_helper_registered_like_frappe(page):
+    jinja2 = pytest.importorskip("jinja2")
+    from jinja2.sandbox import SandboxedEnvironment
+
+    utils = _asset_version()
+    base = "{% block page_content %}{% endblock %}"
+    environment = SandboxedEnvironment(
+        loader=jinja2.DictLoader({"templates/web.html": base}),
+        undefined=jinja2.StrictUndefined)
+    environment.globals[utils.asset_version.__name__] = utils.asset_version
+    source = (APP / "www" / f"{page}.html").read_text(encoding="utf-8")
+    html = environment.from_string(source).render()
+    assert f"chaotic.js?v={utils.asset_version('js/chaotic.js')}" in html
+    assert "{{" not in html and "asset_version" not in html
