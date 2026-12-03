@@ -528,6 +528,7 @@ Measured results: [docs/security_and_measurements.md](docs/security_and_measurem
 |---|---|---|
 | "Cannot reach the Chaotic agent" | Not running, built for another site address, or browser blocked it | Run the installer again; make sure it was built for the exact address in the browser; allow access to apps on this device |
 | "The site could not complete the request (error 417: ...)" | The Frappe side is not configured, e.g. `chaotic_api_url` or `chaotic_api_key` missing | Read the text after the error number; fix the site config |
+| Page has the new layout but behaves like the old version (old generic error, Show buttons dead) | The browser cached an older script (the site serves `/assets` with a one-year cache). Fixed from this version: script URLs carry a content fingerprint | Ctrl+Shift+R once on versions before the fix |
 | Installer says the TPM could not be used | No TPM 2.0, or it is disabled in the BIOS | Enable it, or use another PC |
 | Windows says "Windows protected your PC" | The installer is not code-signed | More info, then Run anyway |
 | "This PC is not set up yet" | No TPM key on this PC | Set it up in My devices |

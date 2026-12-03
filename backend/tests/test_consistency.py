@@ -45,3 +45,40 @@ def test_published_agent_package_matches_the_source():
     assert published.read_bytes() == build(), "run scripts/build_agent_package.py"
     listed = published.with_name("chaotic-agent.zip.sha256").read_text().split()[0]
     assert listed == hashlib.sha256(published.read_bytes()).hexdigest()
+
+
+def _asset_version():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("chaotic_utils", APP / "utils.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_asset_version_follows_file_content(tmp_path, monkeypatch):
+    utils = _asset_version()
+    monkeypatch.setattr(utils, "PUBLIC", tmp_path)
+    utils.asset_version.cache_clear()
+    (tmp_path / "a.js").write_text("one")
+    first = utils.asset_version("a.js")
+    utils.asset_version.cache_clear()
+    (tmp_path / "a.js").write_text("two")
+    assert utils.asset_version("a.js") != first
+    assert utils.asset_version("../outside") == "0"        # stays inside public/
+    assert utils.asset_version("missing.js") == "0"
+
+
+def test_every_page_script_is_versioned_by_content():
+    utils = _asset_version()
+    pages = list((APP / "www").glob("chaotic-*.html"))
+    assert pages
+    for page in pages:
+        text = page.read_text(encoding="utf-8")
+        for src in re.findall(r'<script src="/assets/chaotic_erpnext/([^"?]+)', text):
+            assert f"?v={{{{ asset_version('{src}') }}}}" in text, f"{page.name}: {src}"
+            assert utils.asset_version(src) not in ("0", ""), src
+
+
+def test_hook_registers_the_template_helper():
+    assert "chaotic_erpnext.utils.asset_version" in (APP / "hooks.py").read_text(encoding="utf-8")

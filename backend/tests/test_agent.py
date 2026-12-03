@@ -81,7 +81,10 @@ def test_quote_covers_purpose_user_site_and_challenge(running):
 ])
 def test_other_callers_get_nothing(running, kwargs):
     port, quoter = running
-    status, headers, _ = call(port, **kwargs)
+    try:
+        status, headers, _ = call(port, **kwargs)
+    except ConnectionError:         # refused before the body was read: the caller gets nothing
+        status, headers = 403, {}
     assert status == 403
     assert "Access-Control-Allow-Origin" not in headers
     assert quoter.calls == []
