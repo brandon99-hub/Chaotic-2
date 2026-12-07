@@ -1,6 +1,7 @@
 """Values repeated across the authority, the browser script and the package."""
 
 import hashlib
+import json
 import re
 import sys
 from pathlib import Path
@@ -120,3 +121,31 @@ def test_pages_render_with_the_helper_registered_like_frappe(page):
     html = environment.from_string(source).render()
     assert f"chaotic.js?v={utils.asset_version('js/chaotic.js')}" in html
     assert "{{" not in html and "asset_version" not in html
+
+
+def test_workspace_shortcuts_point_at_real_entries():
+    # Frappe draws a shortcut block only if a row in "shortcuts" has the same
+    # label; otherwise the workspace shows "The block can not be displayed correctly".
+    app = ROOT / "frappe_addons" / "chaotic_erpnext" / "chaotic_erpnext"
+    for path in (app / "chaotic" / "workspace").glob("*/*.json"):
+        workspace = json.loads(path.read_text(encoding="utf-8"))
+        labels = {row["label"] for row in workspace.get("shortcuts", [])}
+        for block in json.loads(workspace["content"]):
+            if block["type"] == "shortcut":
+                assert block["data"]["shortcut_name"] in labels, path.name
+        for row in workspace.get("shortcuts", []):
+            if row["type"] == "Page":
+                folder = row["link_to"].replace("-", "_")
+                assert (app / "chaotic" / "page" / folder / f"{folder}.json").exists(), row
+
+
+def test_benchmark_page_calls_only_existing_methods():
+    app = ROOT / "frappe_addons" / "chaotic_erpnext" / "chaotic_erpnext"
+    script = (app / "chaotic" / "page" / "chaotic_benchmarks" / "chaotic_benchmarks.js").read_text(encoding="utf-8")
+    api = (app / "api.py").read_text(encoding="utf-8")
+    for method in re.findall(r"chaotic_erpnext\.api\.(\w+)", script):
+        assert f"def {method}(" in api, method
+    # Same localStorage keys as the sign-in script that writes them.
+    sign_in = (app / "public" / "js" / "chaotic.js").read_text(encoding="utf-8")
+    for key in ("chaotic_timings", "chaotic_debug"):
+        assert key in script and key in sign_in, key
