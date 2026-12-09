@@ -5,6 +5,11 @@ Reads PCRs 0,1,2,3,7, creates a restricted signing key under the storage root
 key, quotes a fresh nonce, verifies the result independently of the TPM, and
 flushes the key. Nothing persistent is written to the TPM or to disk.
 
+Then the PIN key (agent 2.0): a key that needs a PIN and is covered by the
+TPM's dictionary-attack lockout. It must sign with the right PIN and refuse a
+wrong one. That one wrong try adds 1 to the TPM's failure counter, which the
+TPM forgets again after its lockout interval.
+
     python agent/feasibility.py
 """
 
@@ -20,7 +25,8 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 sys.path.insert(0, str(Path(__file__).parent))
 from tpm2 import (  # noqa: E402
-    STORAGE_ROOT_KEY, Reader, Tpm, TpmError, attestation_key_template, pcr_selection,
+    ATTESTATION_KEY_ATTRIBUTES, STORAGE_ROOT_KEY, TPM_PT_LOCKOUT_COUNTER, TPM_PT_LOCKOUT_INTERVAL,
+    TPM_PT_MAX_AUTH_FAIL, Reader, Tpm, TpmError, attestation_key_template, pcr_selection,
 )
 
 PCRS = [0, 1, 2, 3, 7]
@@ -59,7 +65,8 @@ def main() -> int:
             tpm.read_public(STORAGE_ROOT_KEY)
 
             step = "create attestation key"
-            private, public = tpm.create(STORAGE_ROOT_KEY, attestation_key_template())
+            private, public = tpm.create(STORAGE_ROOT_KEY,
+                                         attestation_key_template(ATTESTATION_KEY_ATTRIBUTES))
 
             step = "load attestation key"
             handle = tpm.load(STORAGE_ROOT_KEY, private, public)
@@ -68,6 +75,9 @@ def main() -> int:
             nonce = os.urandom(32)
             attest, signature = tpm.quote(handle, nonce, PCRS)
             tpm.flush(handle)
+
+            step = "PIN key"
+            pin_results = pin_key_checks(tpm)
     except TpmError as error:
         print(f"FAILED at step '{step}': {error}")
         return 1
@@ -92,8 +102,38 @@ def main() -> int:
               digest == hashlib.sha256(b"".join(values[i] for i in PCRS)).digest()),
     ]
     print(f"Wrapped private blob: {len(private)} bytes, public area: {len(public)} bytes")
+    results += pin_results
     print("RESULT:", "feasible" if all(results) else "NOT feasible")
     return 0 if all(results) else 1
+
+
+def pin_key_checks(tpm) -> list:
+    counter = tpm.get_property(TPM_PT_LOCKOUT_COUNTER)
+    print(f"PIN key. TPM lockout: {counter} recent failures, locks at "
+          f"{tpm.get_property(TPM_PT_MAX_AUTH_FAIL)}, forgets one every "
+          f"{tpm.get_property(TPM_PT_LOCKOUT_INTERVAL)} s")
+    pin = hashlib.sha256(b"feasibility check PIN 1234").digest()
+    private, public = tpm.create(STORAGE_ROOT_KEY, attestation_key_template(), auth=pin)
+    handle = tpm.load(STORAGE_ROOT_KEY, private, public)
+    try:
+        nonce = os.urandom(32)
+        attest, signature = tpm.quote(handle, nonce, PCRS, auth=pin)
+        try:
+            tpm.quote(handle, nonce, PCRS, auth=hashlib.sha256(b"wrong").digest())
+            refused, code = False, None
+        except TpmError as error:
+            refused, code = error.wrong_pin, error.code
+    finally:
+        tpm.flush(handle)
+    attributes = int.from_bytes(public[4:8], "big")
+    return [
+        check("PIN key signs with the right PIN",
+              signature_ok(public_key_from(public), signature, attest)),
+        check(f"PIN key refuses a wrong PIN (code {code and hex(code)})", refused),
+        check("PIN key is covered by the lockout (noDA clear)", not attributes & 0x400),
+        check("wrong PIN was counted by the TPM",
+              tpm.get_property(TPM_PT_LOCKOUT_COUNTER) == counter + 1),
+    ]
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 """
 Minimal TPM 2.0 client over Windows TPM Base Services (tbs.dll).
 
-Only the commands the agent needs: PCR_Read, ReadPublic, Create, Load, Quote
-and FlushContext. No third-party packages.
+Only the commands the agent needs: PCR_Read, ReadPublic, Create, Load, Quote,
+FlushContext and GetCapability. No third-party packages.
 
 Keys are created as children of the Windows storage root key. The TPM returns
 the private part wrapped (encrypted) by that parent, so it can be stored on
@@ -20,9 +20,28 @@ ALG_SHA256 = 0x000B
 ALG_NULL = 0x0010
 ALG_RSASSA = 0x0014
 
+ATTR_FIXED_TPM = 0x00000002
+ATTR_FIXED_PARENT = 0x00000010
+ATTR_SENSITIVE_DATA_ORIGIN = 0x00000020
+ATTR_USER_WITH_AUTH = 0x00000040
+ATTR_NO_DA = 0x00000400
+ATTR_RESTRICTED = 0x00010000
+ATTR_SIGN = 0x00040000
+
 # fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | noDA
-# | restricted | sign
+# | restricted | sign: the key of agents before 2.0, usable without a password.
 ATTESTATION_KEY_ATTRIBUTES = 0x00050472
+# The same without noDA: the key needs its PIN, and the TPM counts wrong PINs
+# towards its dictionary-attack lockout (shared by every such key on this TPM).
+PIN_KEY_ATTRIBUTES = ATTESTATION_KEY_ATTRIBUTES & ~ATTR_NO_DA
+
+# TPM_RC_AUTH_FAIL (wrong password for a session) and TPM_RC_LOCKOUT.
+RC_AUTH_FAIL = 0x08E
+RC_LOCKOUT = 0x921
+
+TPM_PT_LOCKOUT_COUNTER = 0x20E
+TPM_PT_MAX_AUTH_FAIL = 0x20F
+TPM_PT_LOCKOUT_INTERVAL = 0x210
 
 _ST_NO_SESSIONS = 0x8001
 _ST_SESSIONS = 0x8002
@@ -34,12 +53,23 @@ _CC_QUOTE = 0x00000158
 _CC_FLUSH_CONTEXT = 0x00000165
 _CC_READ_PUBLIC = 0x00000173
 _CC_PCR_READ = 0x0000017E
+_CC_GET_CAPABILITY = 0x0000017A
+_CAP_TPM_PROPERTIES = 6
 
 
 class TpmError(RuntimeError):
     def __init__(self, message, code=None):
         super().__init__(message if code is None else f"{message} (code 0x{code & 0xFFFFFFFF:08X})")
         self.code = code
+
+    @property
+    def wrong_pin(self) -> bool:
+        """TPM_RC_AUTH_FAIL for any session: 0x98E for the first (bits 8-11 name the session)."""
+        return self.code is not None and self.code & 0xFFFFF0FF == RC_AUTH_FAIL
+
+    @property
+    def locked_out(self) -> bool:
+        return self.code == RC_LOCKOUT
 
 
 def sized(data: bytes) -> bytes:
@@ -80,10 +110,10 @@ def pcr_selection(pcrs) -> bytes:
     return struct.pack(">IHB", 1, ALG_SHA256, 3) + bytes(bitmap)
 
 
-def attestation_key_template() -> bytes:
+def attestation_key_template(attributes: int = PIN_KEY_ATTRIBUTES) -> bytes:
     """TPMT_PUBLIC for a restricted RSA-2048 RSASSA/SHA-256 signing key."""
     return b"".join([
-        struct.pack(">HHI", ALG_RSA, ALG_SHA256, ATTESTATION_KEY_ATTRIBUTES),
+        struct.pack(">HHI", ALG_RSA, ALG_SHA256, attributes),
         sized(b""),                                      # authPolicy
         struct.pack(">H", ALG_NULL),                     # no symmetric cipher
         struct.pack(">HH", ALG_RSASSA, ALG_SHA256),      # signing scheme
@@ -131,12 +161,13 @@ class Tpm:
             raise TpmError("TPM Base Services rejected the command", result)
         return response.raw[:length.value]
 
-    def _command(self, code, handles=(), params=b"", authorized=False, response_handles=0):
+    def _command(self, code, handles=(), params=b"", authorized=False, response_handles=0,
+                 password=b""):
         """Run one command; return (response handles, response parameters)."""
         body = b"".join(struct.pack(">I", handle) for handle in handles)
         if authorized:
-            # Empty-password session for the first handle.
-            auth = struct.pack(">IHBH", _RS_PASSWORD, 0, 0, 0)
+            # Password session for the first handle (empty unless the key has a PIN).
+            auth = struct.pack(">IHB", _RS_PASSWORD, 0, 0) + sized(password)
             body += struct.pack(">I", len(auth)) + auth
         body += params
         tag = _ST_SESSIONS if authorized else _ST_NO_SESSIONS
@@ -168,10 +199,19 @@ class Tpm:
             raise TpmError("TPM did not return every requested PCR")
         return dict(zip(wanted, digests))
 
-    def create(self, parent: int, template: bytes):
-        """Create a child key; return (wrapped private blob, TPMT_PUBLIC)."""
+    def get_property(self, prop: int) -> int:
+        """One TPM_PT_* value, e.g. the lockout counter."""
+        _, out = self._command(_CC_GET_CAPABILITY,
+                               params=struct.pack(">III", _CAP_TPM_PROPERTIES, prop, 1))
+        out.u8()                                         # more data
+        if out.u32() != _CAP_TPM_PROPERTIES or out.u32() < 1 or out.u32() != prop:
+            raise TpmError("TPM did not return the requested property")
+        return out.u32()
+
+    def create(self, parent: int, template: bytes, auth: bytes = b""):
+        """Create a child key needing `auth`; return (wrapped private blob, TPMT_PUBLIC)."""
         params = b"".join([
-            sized(sized(b"") + sized(b"")),              # empty auth and data
+            sized(sized(auth) + sized(b"")),             # the key's password, no data
             sized(template),
             sized(b""),                                  # outside info
             struct.pack(">I", 0),                        # no creation PCRs
@@ -188,10 +228,10 @@ class Tpm:
         )
         return handles[0]
 
-    def quote(self, key: int, qualifying_data: bytes, pcrs):
+    def quote(self, key: int, qualifying_data: bytes, pcrs, auth: bytes = b""):
         """Return (TPMS_ATTEST bytes, RSASSA signature) over the given PCRs."""
         params = sized(qualifying_data) + struct.pack(">H", ALG_NULL) + pcr_selection(sorted(set(pcrs)))
-        _, out = self._command(_CC_QUOTE, [key], params, authorized=True)
+        _, out = self._command(_CC_QUOTE, [key], params, authorized=True, password=auth)
         attest = out.sized()
         scheme, hash_alg = out.u16(), out.u16()
         if (scheme, hash_alg) != (ALG_RSASSA, ALG_SHA256):

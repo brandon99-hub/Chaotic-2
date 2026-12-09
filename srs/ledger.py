@@ -6,13 +6,26 @@ Records SRS ceremonies, device enrollments, and authentication events.
 import json
 import time
 import hashlib
+import threading
 from typing import Dict, List
 from pathlib import Path
+
+
+GENESIS_HASH = "0" * 64       # what the first line of a new ledger points back to
+
+
+def _hash_of(entry: Dict) -> str:
+    return hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
 
 
 class TransparencyLedger:
     """
     Append-only ledger for transparency and audit.
+
+    Each line carries the hash of the line before it, so a line that is removed,
+    moved or edited breaks the chain. Lines cut from the very end are only
+    noticed by comparing the last hash with one noted earlier, and someone who
+    rewrites the whole file can rebuild the chain.
     
     Records:
     - SRS ceremony events
@@ -30,6 +43,9 @@ class TransparencyLedger:
         """
         self.ledger_path = Path(ledger_path)
         self._ensure_ledger_exists()
+        # Requests run in parallel: two lines must not follow the same one.
+        self._lock = threading.Lock()
+        self._last_hash, self._needs_newline = self._read_tail()
     
     def _ensure_ledger_exists(self):
         """Create ledger file if it doesn't exist."""
@@ -54,17 +70,30 @@ class TransparencyLedger:
             "data": data
         }
         
-        # Compute entry hash
-        entry_json = json.dumps(entry, sort_keys=True)
-        entry_hash = hashlib.sha256(entry_json.encode()).hexdigest()
-        entry["entry_hash"] = entry_hash
-        
-        # Append to ledger (JSON Lines format)
-        with open(self.ledger_path, 'a') as f:
-            f.write(json.dumps(entry) + '\n')
-        
+        with self._lock:
+            entry["prev_hash"] = self._last_hash
+            entry_hash = _hash_of(entry)
+            entry["entry_hash"] = entry_hash
+
+            # Append to ledger (JSON Lines format)
+            with open(self.ledger_path, 'a') as f:
+                # A half-written line must not swallow the next one.
+                f.write(('\n' if self._needs_newline else '') + json.dumps(entry) + '\n')
+            self._last_hash, self._needs_newline = entry_hash, False
+
         return entry_hash
-    
+
+    def _read_tail(self):
+        """(hash of the last readable line, whether the file ends mid-line)."""
+        last, text = GENESIS_HASH, ""
+        with open(self.ledger_path, 'r', errors='replace') as f:
+            for text in f:
+                try:
+                    last = json.loads(text)["entry_hash"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+        return last, bool(text) and not text.endswith('\n')
+
     def log_srs_ceremony(self, srs_id: str, participants: List[str], transcript_hash: str):
         """Log SRS ceremony event."""
         return self.append_entry("srs_ceremony", {
@@ -163,32 +192,44 @@ class TransparencyLedger:
     
     def verify_ledger_integrity(self) -> bool:
         """
-        Verify ledger integrity by recomputing entry hashes.
-        
+        Recompute every hash and check that each line follows the one before it.
+
+        Lines written before chaining have no prev_hash. They are accepted only
+        ahead of the first chained line, which points back to the last of them.
+
         Returns:
-            True if all hashes are valid
+            True if every line is intact and in place
         """
-        if not self.ledger_path.exists():
-            return True
-        
-        with open(self.ledger_path, 'r') as f:
-            for line_num, line in enumerate(f, 1):
-                if not line.strip():
-                    continue
-                
+        return self.check()["valid"]
+
+    def check(self) -> Dict:
+        """{"valid", "entries", "last_hash"}; note the last two to catch cuts."""
+        previous, entries, chained = GENESIS_HASH, 0, False
+        with self._lock:                    # do not read a half-written line
+            lines = (self.ledger_path.read_bytes().splitlines()
+                     if self.ledger_path.exists() else [])
+
+        for line_num, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            try:
                 entry = json.loads(line)
-                stored_hash = entry.pop("entry_hash", None)
-                
-                # Recompute hash
-                entry_json = json.dumps(entry, sort_keys=True)
-                computed_hash = hashlib.sha256(entry_json.encode()).hexdigest()
-                
-                if stored_hash != computed_hash:
-                    print(f"[Ledger] Integrity violation at line {line_num}")
-                    return False
-        
-        return True
-    
+                stored_hash = entry.pop("entry_hash")
+                intact = stored_hash == _hash_of(entry)
+                if "prev_hash" in entry:
+                    intact = intact and entry["prev_hash"] == previous
+                    chained = True
+                else:
+                    intact = intact and not chained
+            except (ValueError, KeyError, TypeError, AttributeError):
+                intact = False
+            if not intact:
+                print(f"[Ledger] Integrity violation at line {line_num}")
+                return {"valid": False, "entries": entries, "last_hash": previous}
+            previous, entries = stored_hash, entries + 1
+
+        return {"valid": True, "entries": entries, "last_hash": previous}
+
     def get_stats(self) -> Dict:
         """Get ledger statistics."""
         stats = {

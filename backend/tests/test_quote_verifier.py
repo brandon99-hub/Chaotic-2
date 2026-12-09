@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from quote_verifier import QuoteError, verify_quote
+from quote_verifier import QuoteError, changed_pcrs, verify_quote
 from sim_tpm import ATTRIBUTES, SimulatedTpm
 
 NONCE = b"\x42" * 32
@@ -59,8 +59,18 @@ def test_changed_boot_state_is_rejected(tpm):
     tpm.pcrs[7] = b"\x07" * 32
     try:
         assert reason(lambda: verify(tpm, tpm.quote(NONCE), baseline=baseline)) == "pcr_mismatch"
+        with pytest.raises(QuoteError) as caught:
+            verify(tpm, tpm.quote(NONCE), baseline=baseline)
+        assert caught.value.changed == ["7"]
+        assert caught.value.values["7"] == "07" * 32
     finally:
         tpm.pcrs[7] = original
+
+
+def test_changed_pcrs_lists_differences_in_number_order():
+    assert changed_pcrs({"0": "a", "2": "b", "10": "c"}, {"0": "a", "2": "x", "10": "y"}) == ["2", "10"]
+    assert changed_pcrs({"0": "a", "7": "b"}, {"0": "a"}) == ["7"]
+    assert changed_pcrs({"0": "a"}, {"0": "a"}) == []
 
 
 def test_missing_pcr_is_rejected(tpm):
@@ -114,3 +124,13 @@ def test_quote_from_this_machines_tpm_verifies():
         "pcrs": {str(i): value.hex() for i, value in pcrs.items()},
     }
     assert verify_quote(quote, public_area=public, qualifying_data=nonce, baseline=None) == quote["pcrs"]
+
+
+def test_pin_protected_keys():
+    from quote_verifier import pin_protected
+    from sim_tpm import ATTRIBUTES, OLD_ATTRIBUTES
+    assert pin_protected(SimulatedTpm().public_area)
+    assert not pin_protected(SimulatedTpm(OLD_ATTRIBUTES).public_area)            # no lockout
+    assert not pin_protected(SimulatedTpm(ATTRIBUTES & ~0x40).public_area)        # policy only
+    assert not pin_protected(SimulatedTpm(policy=bytes(range(1, 33))).public_area)  # a policy could stand in
+    assert not pin_protected(bytes.fromhex("0001"))

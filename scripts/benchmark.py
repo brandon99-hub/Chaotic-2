@@ -11,11 +11,12 @@ summaries are written to build/benchmarks/pc-<time>.json.
 
 Proofs are made with the snarkjs command line and the key derivation with
 Python's hashlib, so the browser's own times differ; those are measured in the
-browser (see docs/security_and_measurements.md).
+browser (see docs/security_and_measurements.md). The browser's two OPRF steps
+(blind, unblind) run in node and are left out of the timings, because starting
+node each time would swamp them; the authority's OPRF step is in "challenge".
 """
 
 import argparse
-import hashlib
 import json
 import os
 import secrets
@@ -30,10 +31,12 @@ sys.path[:0] = [str(Path(__file__).resolve().parent)]
 
 from bench_stats import machine_info, summarise  # noqa: E402
 
+BENCH_PIN = "benchmark-pin"    # typed by the script; the time a person takes is not measured
+
 STEPS = {
-    "challenge": "Challenge issue (authority)",
+    "challenge": "Challenge issue + OPRF evaluation (authority)",
     "kdf": "PBKDF2, 600 000 rounds (Python hashlib)",
-    "quote": "TPM quote with PCRs (this PC's TPM)",
+    "quote": "TPM quote with PCRs and PIN (this PC's TPM)",
     "prove": "Groth16 proof (snarkjs command line)",
     "verify_quote": "  part: quote check (authority)",
     "verify_proof_cli": "  part: proof check, snarkjs command line",
@@ -68,7 +71,8 @@ def main():
     from auth_service import AuthService
     from bench_prover import PersistentVerifier, prove
     from database import Base, engine
-    from protocol import KDF_ITERATIONS, SNARK_FIELD, binding
+    import oprf_browser
+    from protocol import binding
     from quote_verifier import verify_quote
     from server import TpmQuoter
     from settings import load_settings
@@ -78,14 +82,14 @@ def main():
     service = AuthService(settings, zksnark_utils.verify_proof)
     quoter = TpmQuoter(folder / "key.json")
     warm_verifier = PersistentVerifier(workers=1)
-    user, password = "bench@example.test", b"benchmark password"
+    user, password = "bench@example.test", "benchmark password"
 
     # Enrol once (not measured), keeping the PCR baseline for the quote check.
-    issued = service.new_challenge(user, "enroll")
-    key = hashlib.pbkdf2_hmac("sha256", password, bytes.fromhex(issued["salt"]), KDF_ITERATIONS, 32)
-    secret = int.from_bytes(key, "big") % SNARK_FIELD
+    blinded = oprf_browser.blind(password)
+    issued = service.new_challenge(user, "enroll", blinded=blinded["blinded"])
+    secret = oprf_browser.derive(password, blinded, issued)
     value = binding("enroll", user, settings.site_origin, issued["challenge"])
-    quote = quoter.quote(value, create=True)
+    quote = quoter.quote(value, BENCH_PIN, new_key=True)      # a temporary PIN key
     public_area = bytes.fromhex(quote["public"])
     baseline = verify_quote(quote, public_area=public_area, qualifying_data=value, baseline=None)
     proof, signals = prove(secret, issued["binding_field"])
@@ -97,12 +101,14 @@ def main():
     for run in range(total_runs):
         service._recent.clear()                 # not measuring the rate limiter
         took = {}
-        took["challenge"], issued = timed(lambda: service.new_challenge(user, "login"))
-        took["kdf"], key = timed(lambda: hashlib.pbkdf2_hmac(
-            "sha256", password, bytes.fromhex(issued["salt"]), KDF_ITERATIONS, 32))
-        secret = int.from_bytes(key, "big") % SNARK_FIELD
+        blinded = oprf_browser.blind(password)                      # not timed (node start-up)
+        took["challenge"], issued = timed(
+            lambda: service.new_challenge(user, "login", blinded=blinded["blinded"]))
+        output = oprf_browser.unblind(password, blinded, issued["evaluated"])   # not timed
+        took["kdf"], secret = timed(lambda: oprf_browser.stretch(
+            output, issued["salt"], issued["kdf_iterations"]))
         value = binding("login", user, settings.site_origin, issued["challenge"])
-        took["quote"], quote = timed(lambda: quoter.quote(value, create=False))
+        took["quote"], quote = timed(lambda: quoter.quote(value, BENCH_PIN))
         took["prove"], (proof, signals) = timed(lambda: prove(secret, issued["binding_field"]))
 
         # The parts of the authority's check, timed on their own.

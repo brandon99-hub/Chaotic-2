@@ -10,6 +10,11 @@ A quote is accepted only if
     signed digest, and
   * when a baseline is given, every PCR equals it.
 
+Setting up a PC additionally needs a PIN key (pin_protected): usable only
+with its authorization value (the agent's PIN), and covered by the TPM's
+dictionary-attack lockout. The TPM does not reveal whether that value is
+empty, so this relies on an honest agent at setup, like the rest of it.
+
 Enrollment is trust-on-first-use: the TPM manufacturer's endorsement
 certificate is not checked, so this does not prove the key is in real hardware.
 """
@@ -31,6 +36,8 @@ _ST_ATTEST_QUOTE = 0x8018
 _FIXED_TPM = 0x00000002
 _FIXED_PARENT = 0x00000010
 _SENSITIVE_DATA_ORIGIN = 0x00000020
+_USER_WITH_AUTH = 0x00000040
+_NO_DA = 0x00000400
 _RESTRICTED = 0x00010000
 _DECRYPT = 0x00020000
 _SIGN = 0x00040000
@@ -38,9 +45,18 @@ _REQUIRED = _FIXED_TPM | _FIXED_PARENT | _SENSITIVE_DATA_ORIGIN | _RESTRICTED | 
 
 
 class QuoteError(ValueError):
-    def __init__(self, reason: str):
+    """For pcr_mismatch, `changed` lists the PCRs that differ and `values` the reported ones."""
+
+    def __init__(self, reason: str, changed=(), values=None):
         super().__init__(reason)
         self.reason = reason
+        self.changed = list(changed)
+        self.values = values
+
+
+def changed_pcrs(baseline: dict, values: dict) -> list:
+    """Indices whose value differs or is missing on either side, in number order."""
+    return sorted((i for i in set(baseline) | set(values) if baseline.get(i) != values.get(i)), key=int)
 
 
 class _Reader:
@@ -67,6 +83,21 @@ class _Reader:
 def device_id(public_area: bytes) -> str:
     """Stable identifier of an enrolled key."""
     return hashlib.sha256(public_area).hexdigest()
+
+
+def pin_protected(public_area: bytes) -> bool:
+    """
+    The key can be used only with its password (userWithAuth, and no policy
+    that could stand in for it), and wrong passwords count towards the TPM's
+    lockout (noDA clear).
+    """
+    reader = _Reader(public_area)
+    try:
+        reader.number(">H"), reader.number(">H")
+        attributes, policy = reader.number(">I"), reader.sized()
+    except ValueError:
+        return False
+    return bool(attributes & _USER_WITH_AUTH) and not attributes & _NO_DA and policy == b""
 
 
 def load_public_key(public_area: bytes):
@@ -141,5 +172,5 @@ def verify_quote(quote: dict, *, public_area: bytes, qualifying_data: bytes, bas
 
     values = {index: value.hex() for index, value in reported.items()}
     if baseline is not None and baseline != values:
-        raise QuoteError("pcr_mismatch")
+        raise QuoteError("pcr_mismatch", changed_pcrs(baseline, values), values)
     return values

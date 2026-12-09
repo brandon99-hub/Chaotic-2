@@ -21,6 +21,21 @@ def test_browser_constants_match_the_authority():
     source = SCRIPT.read_text(encoding="utf-8")
     assert re.search(r"SNARK_FIELD = (\d+)n", source).group(1) == str(protocol.SNARK_FIELD)
     assert int(re.search(r"MIN_ITERATIONS = (\d+)", source).group(1)) == protocol.KDF_ITERATIONS
+    assert re.search(r'KDF_SCHEME = "([^"]+)"', source).group(1) == protocol.KDF_SCHEME
+
+
+def test_pages_load_the_oprf_before_the_sign_in_script():
+    """chaotic.js needs window.ChaoticOprf the moment a password is typed."""
+    for page in ("login.html", "chaotic-devices.html"):
+        text = (APP / "www" / page).read_text(encoding="utf-8")
+        assert 0 < text.index("js/oprf.min.js") < text.index("js/chaotic.js"), page
+
+
+def test_the_oprf_library_versions_are_pinned():
+    """The bundle is checked against these exact versions (test_oprf.py)."""
+    package = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["devDependencies"]
+    assert package["@noble/curves"] == "2.2.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", package["esbuild"])
 
 
 def test_published_installer_matches_its_checksum():
@@ -149,3 +164,11 @@ def test_benchmark_page_calls_only_existing_methods():
     sign_in = (app / "public" / "js" / "chaotic.js").read_text(encoding="utf-8")
     for key in ("chaotic_timings", "chaotic_debug"):
         assert key in script and key in sign_in, key
+
+
+def test_installer_and_agent_report_the_same_version():
+    """Windows' Installed apps shows the installer's; the page reads the agent's."""
+    sys.path.insert(0, str(ROOT / "agent"))
+    import agent_install
+    import server
+    assert agent_install.VERSION == server.VERSION

@@ -9,6 +9,10 @@ SNARK_FIELD = 218882428718392752222464057452572750885483644004160343436982041865
 
 PCR_INDICES = (0, 1, 2, 3, 7)
 KDF_ITERATIONS = 600_000            # PBKDF2-HMAC-SHA256, run in the browser
+# How the browser turns the password into X: an RFC 9497 OPRF (P256-SHA256)
+# with the authority's per-user key, then PBKDF2 over the OPRF output.
+# Accounts made before it have kdf "pbkdf2" and must be set up again.
+KDF_SCHEME = "oprf-p256-pbkdf2"
 PURPOSES = ("login", "enroll", "reset")
 
 

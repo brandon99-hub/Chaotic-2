@@ -16,6 +16,7 @@ API_FILE = (Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.skipif(not API_FILE.exists(), reason="addon submodule not checked out")
 
 ALICE, BOB, OFF = "alice@x.test", "bob@x.test", "disabled@x.test"
+BLINDED = "02" + "ab" * 32          # the browser's disguised password (opaque to Frappe)
 
 
 class PermissionError_(Exception):
@@ -49,6 +50,8 @@ class FakeAuthority:
         self.login_user = ALICE
         self.fail = False
         self.counter = 0
+        self.login_failure = None       # (body, status) the authority answers a login with
+        self.enroll_answer = None
 
     def request(self, method, url, json=None, params=None, headers=None, timeout=None):
         self.calls.append((method, url.split("8088")[-1], json or params, headers))
@@ -58,8 +61,12 @@ class FakeAuthority:
         elif path == "/api/challenge":
             self.counter += 1
             body, status = {"success": True, "challenge_id": f"c{self.counter}", **json}, 200
+        elif path == "/api/login" and self.login_failure:
+            body, status = self.login_failure
         elif path == "/api/login":
             body, status = {"success": True, "user": self.login_user}, 200
+        elif path == "/api/enroll" and self.enroll_answer:
+            body, status = self.enroll_answer, 200
         elif path == "/api/devices":
             body, status = {"success": True, "devices": []}, 200
         else:
@@ -103,8 +110,17 @@ def env(monkeypatch):
     frappe.sendmail = lambda **kwargs: mails.append(kwargs)
     frappe.enqueue = lambda method, queue=None, **kwargs: method(**kwargs)
     frappe.only_for = lambda role: throw(role, PermissionError_)
+    frappe.session = types.SimpleNamespace(user="it@x.test")
+    managers = [BOB, "Administrator", OFF]
+
+    def get_all(doctype, filters=None, pluck=None):
+        assert (doctype, filters, pluck) == (
+            "Has Role", {"role": "System Manager", "parenttype": "User"}, "parent")
+        return list(managers)
+
+    frappe.get_all = get_all
     frappe.local = types.SimpleNamespace(
-        login_manager=types.SimpleNamespace(login_as=logins.append))
+        request_ip="203.0.113.9", login_manager=types.SimpleNamespace(login_as=logins.append))
 
     rate_limiter = types.ModuleType("frappe.rate_limiter")
     rate_limiter.rate_limit = lambda **kwargs: (lambda function: function)
@@ -176,7 +192,7 @@ def test_link_works_once(env):
 def test_device_management_needs_a_link_session(env, session):
     for call in (lambda: env.api.device_list(session),
                  lambda: env.api.device_revoke(session, "d"),
-                 lambda: env.api.device_challenge(session, "enroll"),
+                 lambda: env.api.device_challenge(session, "enroll", BLINDED),
                  lambda: env.api.device_submit(session, "enroll", "c1", "{}", "[]", "{}")):
         with pytest.raises(PermissionError_):
             call()
@@ -187,14 +203,33 @@ def test_user_always_comes_from_the_session(env):
     session = session_for(env)
     env.api.device_list(session)
     env.api.device_revoke(session, "d1")
-    env.api.device_challenge(session, "enroll")
+    env.api.device_challenge(session, "enroll", BLINDED)
     assert [call[2]["user"] for call in env.authority.calls] == [ALICE, ALICE, ALICE]
     assert env.authority.calls[0][3]["X-Chaotic-Key"] == "k" * 40
 
 
+def test_challenges_carry_the_callers_address(env):
+    env.api.login_challenge(ALICE.upper(), BLINDED)
+    env.api.device_challenge(session_for(env), "enroll", BLINDED)
+    sent = [call[2] for call in env.authority.calls if call[1] == "/api/challenge"]
+    assert [(body["user"], body["purpose"], body["client"]) for body in sent] == [
+        (ALICE, "login", "203.0.113.9"), (ALICE, "enroll", "203.0.113.9")]
+    assert all(body["blinded"] == BLINDED for body in sent)
+
+
+@pytest.mark.parametrize("blinded", [None, "", "02ab", 5, "02" + "ab" * 40])
+def test_challenges_need_the_blinded_password(env, blinded):
+    """An old copy of the page sends none; nothing reaches the authority."""
+    with pytest.raises(Thrown):
+        env.api.login_challenge(ALICE, blinded)
+    with pytest.raises(Thrown):
+        env.api.device_challenge(session_for(env), "enroll", blinded)
+    assert not [call for call in env.authority.calls if call[1] == "/api/challenge"]
+
+
 def test_session_cannot_answer_someone_elses_challenge(env):
     alice, bob = session_for(env, ALICE), session_for(env, BOB)
-    issued = env.api.device_challenge(alice, "enroll")
+    issued = env.api.device_challenge(alice, "enroll", BLINDED)
     with pytest.raises(PermissionError_):
         env.api.device_submit(bob, "enroll", issued["challenge_id"], "{}", "[]", "{}")
 
@@ -202,7 +237,7 @@ def test_session_cannot_answer_someone_elses_challenge(env):
 def test_device_session_cannot_log_in_or_request_login_challenges(env):
     session = session_for(env)
     with pytest.raises(Thrown):
-        env.api.device_challenge(session, "login")
+        env.api.device_challenge(session, "login", BLINDED)
     assert env.logins == []
 
 
@@ -222,6 +257,66 @@ def test_ineligible_users_are_never_logged_in(env, user):
 
 
 def test_dashboard_data_is_for_system_managers(env):
-    for call in (env.api.get_chaotic_benchmarks, env.api.get_chaotic_health):
+    for call in (env.api.get_chaotic_benchmarks, env.api.get_chaotic_health,
+                 env.api.get_held_devices, lambda: env.api.release_device(ALICE, "d")):
         with pytest.raises(PermissionError_):
             call()
+    assert env.authority.calls == []
+
+
+def held_answer(alert=True, held=True):
+    return ({"success": False, "error": "pcr_mismatch", "detail": {
+        "user": ALICE, "device_id": "d" * 64, "label": "Alice's <b>PC</b>",
+        "changed_pcrs": ["0", "7"], "held": held, "alert": alert}}, 401)
+
+
+def test_changed_pc_alerts_the_user_and_system_managers_once(env):
+    env.authority.login_failure = held_answer()
+    assert env.api.login("c1", "{}", "[]", "{}") == {"success": False, "error": "pcr_mismatch"}
+    assert env.logins == []
+    assert [mail["recipients"] for mail in env.mails] == [[ALICE], [BOB]]
+    user_mail, admin_mail = env.mails
+    assert "PCR 7: Secure Boot" in user_mail["message"] and "PCR 0: firmware" in user_mail["message"]
+    assert "&lt;b&gt;PC&lt;/b&gt;" in user_mail["message"] and "<b>PC</b>" not in user_mail["message"]
+    assert "203.0.113.9" in admin_mail["message"]
+
+    env.authority.login_failure = held_answer(alert=False)      # already on hold
+    env.api.login("c2", "{}", "[]", "{}")
+    assert len(env.mails) == 2
+
+
+def test_released_pc_is_told_to_set_up_again(env):
+    env.authority.login_failure = held_answer(alert=False, held=False)
+    assert env.api.login("c1", "{}", "[]", "{}") == {"success": False, "error": "set_up_again"}
+    assert env.mails == []
+
+
+def test_login_failure_details_never_reach_the_browser(env):
+    env.authority.login_failure = ({"success": False, "error": "device_on_hold",
+                                    "detail": {"device_id": "d"}}, 403)
+    assert env.api.login("c1", "{}", "[]", "{}") == {"success": False, "error": "device_on_hold"}
+
+
+def test_setting_a_pc_up_with_a_new_start_up_state_is_reported(env):
+    session = session_for(env)
+    issued = env.api.device_challenge(session, "enroll", BLINDED)
+    env.mails.clear()
+    env.authority.enroll_answer = {"success": True, "device_id": "d", "baseline_changed": ["2"]}
+    env.api.device_submit(session, "enroll", issued["challenge_id"], "{}", "[]", "{}", "Laptop")
+    assert [mail["recipients"] for mail in env.mails] == [[ALICE, BOB]]
+    assert "PCR 2" in env.mails[0]["message"]
+
+    env.mails.clear()
+    env.authority.enroll_answer = {"success": True, "device_id": "d", "baseline_changed": []}
+    issued = env.api.device_challenge(session, "enroll", BLINDED)
+    env.api.device_submit(session, "enroll", issued["challenge_id"], "{}", "[]", "{}", "Laptop")
+    assert env.mails == []
+
+
+def test_system_managers_can_see_and_release_held_pcs(env):
+    env.api.frappe.only_for = lambda role: None
+    env.api.get_held_devices()
+    env.api.release_device(ALICE.upper(), "d1")
+    assert [(call[0], call[1], call[2]) for call in env.authority.calls] == [
+        ("GET", "/api/devices/held", None),
+        ("POST", "/api/devices/release", {"user": ALICE, "device_id": "d1", "by": "it@x.test"})]

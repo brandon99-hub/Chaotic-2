@@ -30,6 +30,8 @@ from settings import load_settings                      # noqa: E402
 class ChallengeRequest(BaseModel):
     user: str = Field(max_length=254)
     purpose: str
+    client: str = Field(default="", max_length=64)   # address of the person asking
+    blinded: str = Field(default="", max_length=66)  # blinded password, compressed P-256 point
 
 
 class AnswerRequest(BaseModel):
@@ -45,9 +47,14 @@ class RevokeRequest(BaseModel):
     device_id: str = Field(max_length=64)
 
 
+class ReleaseRequest(RevokeRequest):
+    by: str = Field(default="", max_length=140)     # the administrator, as Frappe knows them
+
+
 def create_app(proof_verifier=None) -> FastAPI:
     settings = load_settings()
     Base.metadata.create_all(bind=engine)
+    db_store.add_missing_columns()
     service = AuthService(settings, proof_verifier or zksnark_utils.verify_proof)
 
     app = FastAPI(title="Chaotic authority", docs_url=None, redoc_url=None, openapi_url=None)
@@ -62,7 +69,11 @@ def create_app(proof_verifier=None) -> FastAPI:
 
     @app.exception_handler(AuthError)
     async def auth_error(_, error: AuthError):
-        return JSONResponse({"success": False, "error": error.error}, status_code=error.status)
+        body = {"success": False, "error": error.error}
+        if error.detail:
+            # Only the Frappe app sees this; the PCR values themselves stay here.
+            body["detail"] = {key: value for key, value in error.detail.items() if key != "reported"}
+        return JSONResponse(body, status_code=error.status)
 
     @app.exception_handler(zksnark_utils.ZkSnarkDependencyError)
     async def missing_proof_system(_, error):
@@ -81,7 +92,8 @@ def create_app(proof_verifier=None) -> FastAPI:
 
     @app.post("/api/challenge")
     def challenge(body: ChallengeRequest):
-        return {"success": True, **service.new_challenge(body.user, body.purpose)}
+        return {"success": True,
+                **service.new_challenge(body.user, body.purpose, body.client, body.blinded)}
 
     @app.post("/api/login")
     def login(body: AnswerRequest):
@@ -105,13 +117,23 @@ def create_app(proof_verifier=None) -> FastAPI:
     def revoke(body: RevokeRequest):
         return service.revoke(body.user, body.device_id)
 
+    @app.get("/api/devices/held")
+    def held():
+        return {"success": True, "devices": service.held()}
+
+    @app.post("/api/devices/release")
+    def release(body: ReleaseRequest):
+        return service.release(body.user, body.device_id, body.by)
+
     @app.get("/api/benchmarks")
     def benchmarks():
         return {"success": True, "stats": db_store.statistics()}
 
     @app.get("/api/audit/verify")
     def verify_ledger():
-        return {"success": True, "integrity_valid": service.ledger.verify_ledger_integrity()}
+        state = service.ledger.check()
+        return {"success": True, "integrity_valid": state["valid"],
+                "entries": state["entries"], "last_hash": state["last_hash"]}
 
     return app
 

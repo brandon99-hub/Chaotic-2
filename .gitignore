@@ -76,6 +76,7 @@ data/cache/
 data/challenges/
 data/devices.json
 data/transparency_ledger.jsonl
+data/oprf_seed
 
 # Circuit dependencies
 node_modules/

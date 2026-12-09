@@ -10,7 +10,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 PCRS = (0, 1, 2, 3, 7)
-ATTRIBUTES = 0x00050472
+ATTRIBUTES = 0x00050072          # the agent's PIN key (noDA clear)
+OLD_ATTRIBUTES = 0x00050472      # agents before 2.0: no PIN, no lockout
 
 
 def _sized(data: bytes) -> bytes:
@@ -25,13 +26,13 @@ def _selection(pcrs) -> bytes:
 
 
 class SimulatedTpm:
-    def __init__(self, attributes: int = ATTRIBUTES):
+    def __init__(self, attributes: int = ATTRIBUTES, policy: bytes = b""):
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.pcrs = {i: hashlib.sha256(f"boot-measurement-{i}".encode()).digest() for i in PCRS}
         modulus = self.key.public_key().public_numbers().n.to_bytes(256, "big")
         self.public_area = (
             struct.pack(">HHI", 0x0001, 0x000B, attributes)
-            + _sized(b"")
+            + _sized(policy)
             + struct.pack(">HHHHI", 0x0010, 0x0014, 0x000B, 2048, 0)
             + _sized(modulus)
         )

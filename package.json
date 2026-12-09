@@ -3,6 +3,8 @@
   "private": true,
   "description": "Dependencies needed to compile circuits/auth.circom",
   "devDependencies": {
-    "circomlib": "2.0.5"
+    "@noble/curves": "2.2.0",
+    "circomlib": "2.0.5",
+    "esbuild": "0.25.12"
   }
 }

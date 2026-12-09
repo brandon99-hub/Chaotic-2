@@ -18,7 +18,7 @@ APP_NAME = "ChaoticAgent"
 EXE_NAME = "chaotic-agent.exe"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ChaoticAgent"
-VERSION = "1.1.0"
+VERSION = "2.0.0"
 
 _NO_WINDOW = 0x08000000
 _DETACHED = 0x00000008

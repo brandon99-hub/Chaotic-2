@@ -3,7 +3,6 @@ The real circuit and verification key. Skipped until scripts/setup_snark.ps1
 has produced the artifacts.
 """
 
-import hashlib
 import json
 import os
 import subprocess
@@ -14,7 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import zksnark_utils
-from protocol import KDF_ITERATIONS, SNARK_FIELD, binding, binding_field
+from protocol import SNARK_FIELD, binding, binding_field
+from scripts import oprf_browser
 from sim_tpm import SimulatedTpm
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,12 +31,6 @@ def circuit_is_current():
 
 
 pytestmark = pytest.mark.skipif(not circuit_is_current(), reason="run scripts/setup_snark.ps1 first")
-
-
-def derive(password: str, salt: str) -> int:
-    """What the browser does with WebCrypto."""
-    key = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), KDF_ITERATIONS, 32)
-    return int.from_bytes(key, "big") % SNARK_FIELD
 
 
 def prove(secret: int, challenge: str, folder: Path):
@@ -82,10 +76,12 @@ def test_enroll_and_login_with_real_proofs(tmp_path):
     user, tpm = f"{uuid.uuid4().hex}@example.test", SimulatedTpm()
 
     def attempt(purpose, password, folder):
-        issued = client.post("/api/challenge", json={"user": user, "purpose": purpose}).json()
+        blinded = oprf_browser.blind(password)          # what the page does
+        issued = client.post("/api/challenge", json={"user": user, "purpose": purpose,
+                                                     "blinded": blinded["blinded"]}).json()
         value = binding(purpose, user, os.environ["CHAOTIC_SITE_ORIGIN"], issued["challenge"])
         assert binding_field(value) == issued["binding_field"]
-        proof, signals = prove(derive(password, issued["salt"]), issued["binding_field"],
+        proof, signals = prove(oprf_browser.derive(password, blinded, issued), issued["binding_field"],
                                tmp_path / folder)
         return client.post(f"/api/{purpose}", json={
             "challenge_id": issued["challenge_id"], "proof": proof,
